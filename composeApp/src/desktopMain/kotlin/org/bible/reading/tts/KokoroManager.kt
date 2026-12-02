@@ -1,11 +1,14 @@
 package org.bible.reading.tts
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,6 +28,9 @@ class KokoroManager(
     companion object {
         const val DEFAULT_IDLE_TIMEOUT_MS = 120_000L
         private const val PROBE_CACHE_TTL_MS = 30_000L
+        private const val MAX_PROBE_CACHE_ENTRIES = 64
+        private const val PROBE_TIMEOUT_SECONDS = 15L
+        private const val COMMAND_PROBE_TIMEOUT_SECONDS = 5L
 
         private val registeredWorkers = Collections.synchronizedSet(HashSet<WeakReference<Process>>())
 
@@ -185,11 +191,14 @@ class KokoroManager(
     private val commandCache = ConcurrentHashMap<String, ProbeCacheEntry<Boolean>>()
     private val pythonModuleCache = ConcurrentHashMap<Pair<String, String>, ProbeCacheEntry<Boolean>>()
     private val availabilityCache = ConcurrentHashMap<Triple<String, String, String>, ProbeCacheEntry<Boolean>>()
+    private val cudaCache = ConcurrentHashMap<String, ProbeCacheEntry<Boolean>>()
 
     private val workerMutex = Mutex()
     private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeWorker: WorkerSession? = null
     private var idleReaperJob: Job? = null
+    @Volatile
+    private var workerScriptVerified = false
 
     val isWorkerRunning: Boolean
         get() = activeWorker?.process?.isAlive == true
@@ -198,6 +207,14 @@ class KokoroManager(
         commandCache.clear()
         pythonModuleCache.clear()
         availabilityCache.clear()
+        cudaCache.clear()
+    }
+
+    private fun <K, V> putBounded(map: ConcurrentHashMap<K, ProbeCacheEntry<V>>, key: K, entry: ProbeCacheEntry<V>) {
+        if (map.size >= MAX_PROBE_CACHE_ENTRIES && !map.containsKey(key)) {
+            map.clear()
+        }
+        map[key] = entry
     }
 
     /**
@@ -290,7 +307,7 @@ class KokoroManager(
         }
 
         val available = computeAvailability(configuredPython)
-        availabilityCache[cacheKey] = ProbeCacheEntry(available, now)
+        putBounded(availabilityCache, cacheKey, ProbeCacheEntry(available, now))
         return available
     }
 
@@ -316,6 +333,13 @@ class KokoroManager(
      */
     suspend fun isCudaAvailable(configuredPython: String? = null): Boolean = withContext(Dispatchers.IO) {
         val pythonCmd = resolvePythonPath(configuredPython)
+        val now = System.currentTimeMillis()
+        cudaCache[pythonCmd]?.let { entry ->
+            if (now - entry.timestampMs < PROBE_CACHE_TTL_MS) {
+                return@withContext entry.value
+            }
+        }
+
         val checkScript = """
 import sys
 
@@ -343,12 +367,28 @@ except Exception:
 sys.exit(1)
         """.trimIndent()
 
-        return@withContext try {
-            val process = ProcessBuilder(pythonCmd, "-c", checkScript).start()
-            process.waitFor() == 0
+        val available = try {
+            runInterruptible {
+                val process = ProcessBuilder(pythonCmd, "-c", checkScript)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+                try {
+                    val completed = process.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    completed && process.exitValue() == 0
+                } finally {
+                    if (process.isAlive) {
+                        process.destroyForcibly()
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             false
         }
+        putBounded(cudaCache, pythonCmd, ProbeCacheEntry(available, System.currentTimeMillis()))
+        return@withContext available
     }
 
     private fun isCommandAvailable(cmd: String): Boolean {
@@ -363,12 +403,20 @@ sys.exit(1)
             val p = ProcessBuilder(
                 if (System.getProperty("os.name").lowercase().contains("win")) "where" else "which",
                 cmd
-            ).start()
-            p.waitFor() == 0
+            )
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            try {
+                val completed = p.waitFor(COMMAND_PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                completed && p.exitValue() == 0
+            } finally {
+                if (p.isAlive) p.destroyForcibly()
+            }
         } catch (_: Exception) {
             false
         }
-        commandCache[cmd] = ProbeCacheEntry(available, now)
+        putBounded(commandCache, cmd, ProbeCacheEntry(available, now))
         return available
     }
 
@@ -382,12 +430,20 @@ sys.exit(1)
         }
 
         val available = try {
-            val p = ProcessBuilder(pythonCmd, "-c", "import $moduleName").start()
-            p.waitFor() == 0
+            val p = ProcessBuilder(pythonCmd, "-c", "import $moduleName")
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            try {
+                val completed = p.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                completed && p.exitValue() == 0
+            } finally {
+                if (p.isAlive) p.destroyForcibly()
+            }
         } catch (_: Exception) {
             false
         }
-        pythonModuleCache[cacheKey] = ProbeCacheEntry(available, now)
+        putBounded(pythonModuleCache, cacheKey, ProbeCacheEntry(available, now))
         return available
     }
 
@@ -398,6 +454,20 @@ sys.exit(1)
             terminateWorkerLocked(activeWorker)
             activeWorker = null
         }
+    }
+
+    /**
+     * Synchronously stops any running Kokoro worker process and cancels internal background tasks.
+     * Intended for application shutdown.
+     */
+    fun release() {
+        idleReaperJob?.cancel()
+        idleReaperJob = null
+        val workerToStop = activeWorker
+        activeWorker = null
+        terminateWorkerLocked(workerToStop)
+        workerScope.cancel()
+        invalidateCache()
     }
 
     suspend fun synthesize(
@@ -447,7 +517,9 @@ sys.exit(1)
                     useCuda = useCuda
                 )
 
-                var responseLine = executeOnWorkerLocked(targetKey, workerScriptFile, requestJson, allowRetry = true)
+                val responseLine = runInterruptible {
+                    executeOnWorkerLocked(targetKey, workerScriptFile, requestJson, allowRetry = true)
+                }
                 val ok = isJsonTrue(responseLine, "ok")
                 if (!ok) {
                     val errorMsg = extractJsonString(responseLine, "error")
@@ -461,6 +533,12 @@ sys.exit(1)
                 } else {
                     Result.failure(RuntimeException("Kokoro synthesis failed to generate audio file."))
                 }
+            } catch (ce: CancellationException) {
+                // Tear down the in-flight worker so subsequent requests aren't stalled on a half-processed request
+                terminateWorkerLocked(activeWorker)
+                activeWorker = null
+                if (outputWav.exists()) outputWav.delete()
+                throw ce
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -469,6 +547,9 @@ sys.exit(1)
 
     private fun ensureWorkerScriptFile(): File {
         val scriptFile = File(kokoroDir, "kokoro_worker.py")
+        if (workerScriptVerified && scriptFile.exists()) {
+            return scriptFile
+        }
         val existing = if (scriptFile.exists()) {
             try {
                 scriptFile.readText(Charsets.UTF_8)
@@ -481,6 +562,7 @@ sys.exit(1)
         if (existing != WORKER_SCRIPT) {
             scriptFile.writeText(WORKER_SCRIPT, Charsets.UTF_8)
         }
+        workerScriptVerified = true
         return scriptFile
     }
 
@@ -490,7 +572,7 @@ sys.exit(1)
         requestJson: String,
         allowRetry: Boolean
     ): String {
-        var session = ensureWorkerSessionLocked(targetKey, workerScriptFile)
+        val session = ensureWorkerSessionLocked(targetKey, workerScriptFile)
         return try {
             session.writer.write(requestJson)
             session.writer.newLine()
@@ -500,6 +582,10 @@ sys.exit(1)
                 ?: throw IllegalStateException(formatCrashDiagnostics("Kokoro worker closed stdout unexpectedly", session))
             session.lastUsedAtMs = System.currentTimeMillis()
             response
+        } catch (ie: InterruptedException) {
+            terminateWorkerLocked(session)
+            activeWorker = null
+            throw ie
         } catch (e: Exception) {
             terminateWorkerLocked(session)
             activeWorker = null

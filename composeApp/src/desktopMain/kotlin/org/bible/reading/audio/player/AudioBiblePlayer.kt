@@ -7,6 +7,8 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -19,9 +21,12 @@ import kotlin.math.roundToInt
  */
 class AudioBiblePlayer(
     initialVolume: Float = 0.85f,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
+    scope: CoroutineScope? = null,
     initialPlaybackSpeed: Float = 1.0f
 ) {
+    private val ownsScope: Boolean = scope == null
+    private val scope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     var currentTrack by mutableStateOf<AudioTrack?>(null)
         private set
 
@@ -194,11 +199,16 @@ class AudioBiblePlayer(
     fun pause() {
         activeSession?.pause()
         isPaused = true
+        progressJob?.cancel()
+        progressJob = null
     }
 
     fun resume() {
         activeSession?.resume()
         isPaused = false
+        if (isPlaying) {
+            startProgressPolling()
+        }
     }
 
     fun stop() {
@@ -349,7 +359,7 @@ class AudioBiblePlayer(
     private fun startProgressPolling() {
         progressJob?.cancel()
         progressJob = scope.launch {
-            while (isActive && isPlaying) {
+            while (isActive && isPlaying && !isPaused) {
                 activeSession?.let { sess ->
                     currentPositionMs = sess.currentPositionMs
                     if (sess.durationMs > 0 && durationMs <= 0) {
@@ -363,5 +373,8 @@ class AudioBiblePlayer(
 
     fun release() {
         stop()
+        if (ownsScope) {
+            scope.cancel()
+        }
     }
 }

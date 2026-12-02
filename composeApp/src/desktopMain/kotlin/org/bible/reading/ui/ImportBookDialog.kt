@@ -5,9 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -111,25 +111,29 @@ fun openBooksFileChooser(
     try {
         val supportedExts = BookImportRegistry.getSupportedExtensions()
         val dialog = FileDialog(null as Frame?, title, FileDialog.LOAD)
-        dialog.isMultipleMode = true
-        dialog.setFilenameFilter { _, name ->
-            val ext = name.substringAfterLast('.', "").lowercase()
-            supportedExts.contains(ext)
-        }
-        dialog.isVisible = true
+        try {
+            dialog.isMultipleMode = true
+            dialog.setFilenameFilter { _, name ->
+                val ext = name.substringAfterLast('.', "").lowercase()
+                supportedExts.contains(ext)
+            }
+            dialog.isVisible = true
 
-        val selectedFiles = dialog.files?.filter { it.isFile && it.exists() }
-        if (!selectedFiles.isNullOrEmpty()) {
-            onFilesSelected(selectedFiles)
-        } else {
-            val file = dialog.file
-            val dir = dialog.directory
-            if (file != null && dir != null) {
-                val selected = File(dir, file)
-                if (selected.exists() && selected.isFile) {
-                    onFilesSelected(listOf(selected))
+            val selectedFiles = dialog.files?.filter { it.isFile && it.exists() }
+            if (!selectedFiles.isNullOrEmpty()) {
+                onFilesSelected(selectedFiles)
+            } else {
+                val file = dialog.file
+                val dir = dialog.directory
+                if (file != null && dir != null) {
+                    val selected = File(dir, file)
+                    if (selected.exists() && selected.isFile) {
+                        onFilesSelected(listOf(selected))
+                    }
                 }
             }
+        } finally {
+            dialog.dispose()
         }
     } catch (e: Exception) {
         println("Error opening file dialog: ${e.message}")
@@ -157,12 +161,25 @@ fun ImportQueueStatusChip(
     importService: BookImportService,
     modifier: Modifier = Modifier
 ) {
-    val importQueueItems = importService.queueItems
-    if (importQueueItems.isEmpty()) return
+    val summary by remember(importService) {
+        derivedStateOf {
+            val queue = importService.queueItems
+            var success = 0
+            var failed = 0
+            for (item in queue) {
+                when (item.status) {
+                    is ImportItemStatus.Success -> success++
+                    is ImportItemStatus.Failed -> failed++
+                    else -> {}
+                }
+            }
+            Triple(queue.size, success, failed)
+        }
+    }
+    val (totalCount, successCount, failedCount) = summary
+    if (totalCount == 0) return
 
     val isImporting = importService.isProcessing
-    val successCount = importQueueItems.count { it.status is ImportItemStatus.Success }
-    val failedCount = importQueueItems.count { it.status is ImportItemStatus.Failed }
     val doneCount = successCount + failedCount
     val chipContainerColor = when {
         isImporting -> MaterialTheme.colorScheme.tertiaryContainer
@@ -194,8 +211,8 @@ fun ImportQueueStatusChip(
                 )
             }
             val label = when {
-                isImporting -> "Importing ${doneCount + 1}/${importQueueItems.size}"
-                failedCount > 0 -> "⚠️ $successCount/${importQueueItems.size} imported"
+                isImporting -> "Importing ${doneCount + 1}/$totalCount"
+                failedCount > 0 -> "⚠️ $successCount/$totalCount imported"
                 else -> "✅ $successCount imported"
             }
             Text(
@@ -222,13 +239,21 @@ fun LocalBookImportContent(
     modifier: Modifier = Modifier
 ) {
     val importService = manager.importService
-    val items = importService.queueItems.toList()
+    val items = importService.queueItems
     val isProcessing = importService.isProcessing
 
-    val successfulBooks = items.mapNotNull { (it.status as? ImportItemStatus.Success)?.book }
-    val failureCount = items.count { it.status is ImportItemStatus.Failed }
-    val pendingCount = items.count { it.status is ImportItemStatus.Pending }
-    val activeItem = items.firstOrNull { it.status is ImportItemStatus.InProgress }
+    val successfulBooks by remember(importService) {
+        derivedStateOf { importService.queueItems.mapNotNull { (it.status as? ImportItemStatus.Success)?.book } }
+    }
+    val failureCount by remember(importService) {
+        derivedStateOf { importService.queueItems.count { it.status is ImportItemStatus.Failed } }
+    }
+    val pendingCount by remember(importService) {
+        derivedStateOf { importService.queueItems.count { it.status is ImportItemStatus.Pending } }
+    }
+    val activeItem by remember(importService) {
+        derivedStateOf { importService.queueItems.firstOrNull { it.status is ImportItemStatus.InProgress } }
+    }
     val completedCount = successfulBooks.size + failureCount
 
     var selectedBookToOpen by remember { mutableStateOf<Book?>(null) }
@@ -408,9 +433,10 @@ fun LocalBookImportContent(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val currentActiveItem = activeItem
                     val statusHeading = when {
-                        isProcessing && activeItem != null ->
-                            "Importing ${completedCount + 1} of ${items.size}: ${activeItem.file.name}" +
+                        isProcessing && currentActiveItem != null ->
+                            "Importing ${completedCount + 1} of ${items.size}: ${currentActiveItem.file.name}" +
                                 if (pendingCount > 0) " ($pendingCount queued)" else ""
                         failureCount == 0 ->
                             "✅ ${successfulBooks.size} of ${items.size} loaded & imported"
@@ -481,14 +507,13 @@ fun LocalBookImportContent(
                 )
             }
         } else {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
+                    .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items.forEach { item ->
+                items(items, key = { it.id }) { item ->
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = when (item.status) {

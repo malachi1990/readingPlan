@@ -35,6 +35,7 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
     override var isPaused: Boolean = false
         private set
 
+    @Volatile
     override var durationMs: Long = -1L
         private set
 
@@ -44,14 +45,18 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
     private val currentPositionAtomic = AtomicLong(0L)
     private val pendingSeekMs = AtomicLong(-1L)
     private val isStopped = AtomicBoolean(false)
+    private val pauseLock = Object()
 
+    @Volatile
     private var currentVolume: Float = 0.85f
 
     @Volatile
     private var currentPlaybackSpeed: Float = 1.0f
 
     private var playbackThread: Thread? = null
+    @Volatile
     private var line: SourceDataLine? = null
+    private var pcmScratchBuffer = ByteArray(4608)
 
     private var onCompletion: (() -> Unit)? = null
     private var onError: ((Throwable) -> Unit)? = null
@@ -108,6 +113,9 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
     override fun resume() {
         if (!isPlaying || !isPaused) return
         isPaused = false
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
         try {
             line?.start()
         } catch (_: Exception) {}
@@ -117,6 +125,9 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
         isStopped.set(true)
         isPlaying = false
         isPaused = false
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
         try {
             line?.stop()
             line?.flush()
@@ -128,6 +139,9 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
         val target = positionMs.coerceAtLeast(0L)
         currentPositionAtomic.set(target)
         pendingSeekMs.set(target)
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
     }
 
     override fun setVolume(volume: Float) {
@@ -197,6 +211,8 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
             val rawBufferSize = ((sampleRate * frameBytes * 0.15).toInt() / frameBytes) * frameBytes
             val lineBufferSize = rawBufferSize.coerceIn(8192, 32768).let { it - (it % frameBytes) }
 
+            if (isStopped.get()) return
+
             val dataLine = AudioSystem.getLine(info) as SourceDataLine
             dataLine.open(format, lineBufferSize)
             applyVolume(dataLine, currentVolume)
@@ -205,8 +221,8 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
 
             val stretcher = PcmTimeStretcher(sampleRate, channels)
 
-            fun emitStretched(pcmBytes: ByteArray) {
-                val stretched = stretcher.process(pcmBytes, pcmBytes.size, currentPlaybackSpeed)
+            fun emitStretched(pcmBytes: ByteArray, length: Int) {
+                val stretched = stretcher.process(pcmBytes, length, currentPlaybackSpeed)
                 if (stretched.isNotEmpty() && !isStopped.get() && pendingSeekMs.get() < 0) {
                     writeChunkedPcm(dataLine, stretched, lineBufferSize, frameBytes)
                 }
@@ -214,7 +230,8 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
 
             // Write first frame (unless a pre-play seek is already queued)
             if (pendingSeekMs.get() < 0) {
-                emitStretched(sampleBufferToPcmBytes(initialSampleBuffer))
+                val byteLen = sampleBufferToPcmBytes(initialSampleBuffer)
+                emitStretched(pcmScratchBuffer, byteLen)
             }
             initialBitstream.closeFrame()
             currentFrame++
@@ -267,7 +284,11 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
                         if (seekTargetMs >= 0) {
                             applySeek(seekTargetMs)
                         }
-                        Thread.sleep(50)
+                        synchronized(pauseLock) {
+                            if (isPaused && !isStopped.get() && pendingSeekMs.get() < 0) {
+                                pauseLock.wait()
+                            }
+                        }
                     }
                     if (!isStopped.get()) {
                         dataLine.start()
@@ -285,7 +306,8 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
                 val header = activeBs.readFrame() ?: break // End of stream reached
                 msPerFrame = header.ms_per_frame()
                 val sampleBuffer = decoder.decodeFrame(header, activeBs) as SampleBuffer
-                emitStretched(sampleBufferToPcmBytes(sampleBuffer))
+                val byteLen = sampleBufferToPcmBytes(sampleBuffer)
+                emitStretched(pcmScratchBuffer, byteLen)
                 activeBs.closeFrame()
 
                 currentFrame++
@@ -336,17 +358,21 @@ private class Mp3StreamSession(override val file: File) : AudioStreamSession {
         }
     }
 
-    private fun sampleBufferToPcmBytes(sampleBuffer: SampleBuffer): ByteArray {
+    private fun sampleBufferToPcmBytes(sampleBuffer: SampleBuffer): Int {
         val buffer = sampleBuffer.buffer
         val length = sampleBuffer.bufferLength
-        val pcmBytes = ByteArray(length * 2)
+        val neededBytes = length * 2
+        if (pcmScratchBuffer.size < neededBytes) {
+            pcmScratchBuffer = ByteArray(neededBytes)
+        }
+        val pcmBytes = pcmScratchBuffer
 
         for (i in 0 until length) {
             val sample = buffer[i].toInt()
             pcmBytes[i * 2] = (sample and 0xFF).toByte()
             pcmBytes[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
         }
-        return pcmBytes
+        return neededBytes
     }
 
     private fun writeChunkedPcm(

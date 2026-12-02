@@ -21,6 +21,9 @@ object OsisConverter {
 
     private const val PRE_PLACEHOLDER_PREFIX = "\u0000PRE_BLOCK_"
     private const val PRE_PLACEHOLDER_SUFFIX = "\u0000"
+    private val PRE_PLACEHOLDER_REGEX = Regex(
+        """${Regex.escape(PRE_PLACEHOLDER_PREFIX)}(\d+)${Regex.escape(PRE_PLACEHOLDER_SUFFIX)}"""
+    )
 
     private val allowedTags = setOf(
         "p", "title", "hi", "q", "list", "item", "note", "reference", "lb", "div", "table", "row", "cell"
@@ -136,7 +139,7 @@ object OsisConverter {
      * Converts a single chapter's HTML/XHTML content into an OSIS XML fragment
      * suitable for storing in a Sword RawGenBook section (.bdt file).
      */
-    fun toOsisSection(chapter: ImportedChapter): String {
+    fun toOsisSection(chapter: ImportedChapter, includeFallbackTitle: Boolean = false): String {
         val convertedBody = convertHtmlToOsisFragment(chapter.rawContent)
 
         val safeId = sanitizeOsisId(if (chapter.id.isNotBlank()) chapter.id else "ch${chapter.order}")
@@ -144,8 +147,8 @@ object OsisConverter {
 
         return buildString(convertedBody.length + 128) {
             append("<div type=\"section\" osisID=\"").append(safeId).append("\">\n")
-            // Include title if not already present in the converted body
-            if (!convertedBody.contains("<title", ignoreCase = true)) {
+            // Only inject a fallback title when explicitly requested (e.g., standalone full OSIS document)
+            if (includeFallbackTitle && !convertedBody.contains("<title", ignoreCase = true)) {
                 append("<title canonical=\"true\" level=\"1\">").append(safeTitle).append("</title>\n")
             }
             append(convertedBody).append("\n")
@@ -181,7 +184,7 @@ object OsisConverter {
             append("""      <div type="book">""").append("\n")
 
             for (ch in book.chapters) {
-                append("   ").append(toOsisSection(ch).replace("\n", "\n  ")).append("\n")
+                append("   ").append(toOsisSection(ch, includeFallbackTitle = true).replace("\n", "\n  ")).append("\n")
             }
 
             append("""      </div>""").append("\n")
@@ -211,126 +214,194 @@ object OsisConverter {
         var text = rawHtml
 
         // 1. Strip comments
-        text = COMMENT_REGEX.replace(text, "")
+        if (text.contains("<!--")) {
+            text = COMMENT_REGEX.replace(text, "")
+        }
 
         // 2. Strip <head>...</head>, <script>...</script>, <style>...</style>
-        text = HEAD_REGEX.replace(text, "")
-        text = SCRIPT_REGEX.replace(text, "")
-        text = STYLE_REGEX.replace(text, "")
+        if (text.contains("<head", ignoreCase = true)) {
+            text = HEAD_REGEX.replace(text, "")
+        }
+        if (text.contains("<script", ignoreCase = true)) {
+            text = SCRIPT_REGEX.replace(text, "")
+        }
+        if (text.contains("<style", ignoreCase = true)) {
+            text = STYLE_REGEX.replace(text, "")
+        }
 
         // 3. Extract <body> if present
-        val bodyMatch = BODY_REGEX.find(text)
-        if (bodyMatch != null) {
-            text = bodyMatch.groupValues[1]
+        if (text.contains("<body", ignoreCase = true)) {
+            val bodyMatch = BODY_REGEX.find(text)
+            if (bodyMatch != null) {
+                text = bodyMatch.groupValues[1]
+            }
         }
 
         // 4. Decode / normalize common HTML whitespace and typography entities
-        text = normalizeHtmlEntities(text)
+        if (text.indexOf('&') >= 0) {
+            text = normalizeHtmlEntities(text)
+        }
 
         // 5. Preformatted blocks: preserve internal whitespace (tabs, carriage returns, newlines) inside <pre>.
         //    Protect with placeholders so inter-block whitespace normalization leaves <pre> untouched.
         val preBlocks = mutableListOf<String>()
-        text = PRE_REGEX.replace(text) { m ->
-            var preContent = m.groupValues[1]
-            if (preContent.startsWith("\r\n")) {
-                preContent = preContent.substring(2)
-            } else if (preContent.startsWith("\n") || preContent.startsWith("\r")) {
-                preContent = preContent.substring(1)
-            }
-            preContent = stripDisallowedTags(preContent)
-            val withLb = PRE_NEWLINE_REGEX.replace(preContent) { nl ->
-                when (nl.value) {
-                    "\r\n", "\r" -> "&#13;<lb/>"
-                    else -> "<lb/>"
+        if (text.contains("<pre", ignoreCase = true)) {
+            text = PRE_REGEX.replace(text) { m ->
+                var preContent = m.groupValues[1]
+                if (preContent.startsWith("\r\n")) {
+                    preContent = preContent.substring(2)
+                } else if (preContent.startsWith("\n") || preContent.startsWith("\r")) {
+                    preContent = preContent.substring(1)
                 }
+                preContent = stripDisallowedTags(preContent)
+                val withLb = PRE_NEWLINE_REGEX.replace(preContent) { nl ->
+                    when (nl.value) {
+                        "\r\n", "\r" -> "&#13;<lb/>"
+                        else -> "<lb/>"
+                    }
+                }
+                val index = preBlocks.size
+                preBlocks.add("<p>$withLb</p>")
+                "\n$PRE_PLACEHOLDER_PREFIX$index$PRE_PLACEHOLDER_SUFFIX\n"
             }
-            val index = preBlocks.size
-            preBlocks.add("<p>$withLb</p>")
-            "\n$PRE_PLACEHOLDER_PREFIX$index$PRE_PLACEHOLDER_SUFFIX\n"
         }
 
         // 6. Preserve raw carriage returns in XML character data (so XML parsers don't normalize \r to \n)
-        text = preserveCarriageReturns(text)
+        if (text.indexOf('\r') >= 0) {
+            text = preserveCarriageReturns(text)
+        }
 
         // 7. Line break / horizontal rule: emit <lb/> and consume following HTML source indentation newline if any
-        text = BR_REGEX.replace(text, "<lb/>")
-        text = HR_REGEX.replace(text, "<lb/>")
+        if (text.contains("<br", ignoreCase = true)) {
+            text = BR_REGEX.replace(text, "<lb/>")
+        }
+        if (text.contains("<hr", ignoreCase = true)) {
+            text = HR_REGEX.replace(text, "<lb/>")
+        }
 
         // 8. Footnotes / Notes: <aside...> -> <note type="explanation">
-        text = ASIDE_OPEN_REGEX.replace(text, "<note type=\"explanation\">")
-        text = ASIDE_CLOSE_REGEX.replace(text, "</note>")
-        text = FOOTNOTE_DIV_REGEX.replace(text, "<note type=\"explanation\">")
+        if (text.contains("<aside", ignoreCase = true) || text.contains("</aside", ignoreCase = true)) {
+            text = ASIDE_OPEN_REGEX.replace(text, "<note type=\"explanation\">")
+            text = ASIDE_CLOSE_REGEX.replace(text, "</note>")
+        }
+        if (text.contains("footnote", ignoreCase = true)) {
+            text = FOOTNOTE_DIV_REGEX.replace(text, "<note type=\"explanation\">")
+        }
 
         // 9. Headings <h1>..<h6> -> <title canonical="true" level="1..6">
-        for ((level, regex) in HEADING_REGEXES) {
-            text = regex.replace(text) { m ->
-                "\n<title canonical=\"true\" level=\"$level\">${m.groupValues[1].trim()}</title>\n"
+        if (text.contains("<h", ignoreCase = true)) {
+            for ((level, regex) in HEADING_REGEXES) {
+                if (text.contains("<h$level", ignoreCase = true)) {
+                    text = regex.replace(text) { m ->
+                        "\n<title canonical=\"true\" level=\"$level\">${m.groupValues[1].trim()}</title>\n"
+                    }
+                }
             }
         }
 
         // 10. Blockquotes -> <q type="block">
-        text = BLOCKQUOTE_OPEN_REGEX.replace(text, "\n<q type=\"block\">")
-        text = BLOCKQUOTE_CLOSE_REGEX.replace(text, "</q>\n")
+        if (text.contains("blockquote", ignoreCase = true)) {
+            text = BLOCKQUOTE_OPEN_REGEX.replace(text, "\n<q type=\"block\">")
+            text = BLOCKQUOTE_CLOSE_REGEX.replace(text, "</q>\n")
+        }
 
         // 11. Lists -> <list> and <item>
-        text = UL_OPEN_REGEX.replace(text, "\n<list>\n")
-        text = UL_CLOSE_REGEX.replace(text, "\n</list>\n")
-        text = OL_OPEN_REGEX.replace(text, "\n<list>\n")
-        text = OL_CLOSE_REGEX.replace(text, "\n</list>\n")
-        text = LI_OPEN_REGEX.replace(text, "\n<item>")
-        text = LI_CLOSE_REGEX.replace(text, "</item>\n")
+        if (text.contains("<ul", ignoreCase = true) || text.contains("</ul", ignoreCase = true)) {
+            text = UL_OPEN_REGEX.replace(text, "\n<list>\n")
+            text = UL_CLOSE_REGEX.replace(text, "\n</list>\n")
+        }
+        if (text.contains("<ol", ignoreCase = true) || text.contains("</ol", ignoreCase = true)) {
+            text = OL_OPEN_REGEX.replace(text, "\n<list>\n")
+            text = OL_CLOSE_REGEX.replace(text, "\n</list>\n")
+        }
+        if (text.contains("<li", ignoreCase = true) || text.contains("</li", ignoreCase = true)) {
+            text = LI_OPEN_REGEX.replace(text, "\n<item>")
+            text = LI_CLOSE_REGEX.replace(text, "</item>\n")
+        }
 
         // 12. Tables -> <table>, <row>, <cell>
-        text = TABLE_OPEN_REGEX.replace(text, "\n<table>\n")
-        text = TABLE_CLOSE_REGEX.replace(text, "\n</table>\n")
-        text = TR_OPEN_REGEX.replace(text, "\n<row>\n")
-        text = TR_CLOSE_REGEX.replace(text, "\n</row>")
-        text = TH_OPEN_REGEX.replace(text, "<cell>")
-        text = TH_CLOSE_REGEX.replace(text, "\t</cell>")
-        text = TD_OPEN_REGEX.replace(text, "<cell>")
-        text = TD_CLOSE_REGEX.replace(text, "\t</cell>")
+        if (text.contains("<table", ignoreCase = true) || text.contains("</table", ignoreCase = true)) {
+            text = TABLE_OPEN_REGEX.replace(text, "\n<table>\n")
+            text = TABLE_CLOSE_REGEX.replace(text, "\n</table>\n")
+        }
+        if (text.contains("<tr", ignoreCase = true) || text.contains("</tr", ignoreCase = true)) {
+            text = TR_OPEN_REGEX.replace(text, "\n<row>\n")
+            text = TR_CLOSE_REGEX.replace(text, "\n</row>")
+        }
+        if (text.contains("<th", ignoreCase = true) || text.contains("</th", ignoreCase = true)) {
+            text = TH_OPEN_REGEX.replace(text, "<cell>")
+            text = TH_CLOSE_REGEX.replace(text, "\t</cell>")
+        }
+        if (text.contains("<td", ignoreCase = true) || text.contains("</td", ignoreCase = true)) {
+            text = TD_OPEN_REGEX.replace(text, "<cell>")
+            text = TD_CLOSE_REGEX.replace(text, "\t</cell>")
+        }
 
         // 13. Paragraphs: ensure separation between paragraphs
-        text = P_OPEN_REGEX.replace(text, "\n<p>")
-        text = P_CLOSE_REGEX.replace(text, "</p>\n")
+        if (text.contains("<p", ignoreCase = true) || text.contains("</p", ignoreCase = true)) {
+            text = P_OPEN_REGEX.replace(text, "\n<p>")
+            text = P_CLOSE_REGEX.replace(text, "</p>\n")
+        }
 
         // 14. Divisions: if <div> is used as block divider
-        text = DIV_OPEN_REGEX.replace(text, "\n")
-        text = DIV_CLOSE_REGEX.replace(text, "\n")
+        if (text.contains("<div", ignoreCase = true) || text.contains("</div", ignoreCase = true)) {
+            text = DIV_OPEN_REGEX.replace(text, "\n")
+            text = DIV_CLOSE_REGEX.replace(text, "\n")
+        }
 
         // 15. Styles: italic, bold, underline
-        text = EM_I_REGEX.replace(text) { m -> "<hi type=\"italic\">${m.groupValues[1]}</hi>" }
-        text = STRONG_B_REGEX.replace(text) { m -> "<hi type=\"bold\">${m.groupValues[1]}</hi>" }
-        text = U_REGEX.replace(text) { m -> "<hi type=\"underline\">${m.groupValues[1]}</hi>" }
+        if (text.contains("<em", ignoreCase = true) || text.contains("<i", ignoreCase = true)) {
+            text = EM_I_REGEX.replace(text) { m -> "<hi type=\"italic\">${m.groupValues[1]}</hi>" }
+        }
+        if (text.contains("<strong", ignoreCase = true) || text.contains("<b", ignoreCase = true)) {
+            text = STRONG_B_REGEX.replace(text) { m -> "<hi type=\"bold\">${m.groupValues[1]}</hi>" }
+        }
+        if (text.contains("<u", ignoreCase = true)) {
+            text = U_REGEX.replace(text) { m -> "<hi type=\"underline\">${m.groupValues[1]}</hi>" }
+        }
 
         // 16. Bible reference anchors or hyperlinks
-        text = REF_ANCHOR_REGEX.replace(text) { m ->
-            "<reference osisRef=\"${escapeXml(m.groupValues[1])}\">${m.groupValues[2]}</reference>"
+        if (text.contains("<a", ignoreCase = true)) {
+            if (text.contains("osisRef", ignoreCase = true)) {
+                text = REF_ANCHOR_REGEX.replace(text) { m ->
+                    "<reference osisRef=\"${escapeXml(m.groupValues[1])}\">${m.groupValues[2]}</reference>"
+                }
+            }
+            // General anchors: strip the tag, keep inner text
+            text = GENERIC_ANCHOR_REGEX.replace(text) { m -> m.groupValues[1] }
         }
-        // General anchors: strip the tag, keep inner text
-        text = GENERIC_ANCHOR_REGEX.replace(text) { m -> m.groupValues[1] }
 
         // 17. Strip all remaining disallowed tags while keeping their text contents
-        text = stripDisallowedTags(text)
+        if (text.indexOf('<') >= 0) {
+            text = stripDisallowedTags(text)
+        }
 
         // 18. Unwrap empty or whitespace-only <hi> tags (e.g. <strong class="calibre6"> </strong>)
-        text = EMPTY_HI_REGEX.replace(text) { m -> m.groupValues[1] }
+        if (text.contains("<hi", ignoreCase = true)) {
+            text = EMPTY_HI_REGEX.replace(text) { m -> m.groupValues[1] }
+        }
 
         // 19. Remove empty / spacer-only block elements (e.g. <p></p>, <p>&nbsp;</p>, <p><br/></p>, <h2>&nbsp;</h2>)
-        text = EMPTY_P_REGEX.replace(text, "\n")
-        text = EMPTY_TITLE_REGEX.replace(text, "\n")
-        text = EMPTY_ITEM_REGEX.replace(text, "\n")
-        text = EMPTY_Q_REGEX.replace(text, "\n")
-        text = EMPTY_LIST_REGEX.replace(text, "\n")
+        if (text.contains("<p>", ignoreCase = true)) text = EMPTY_P_REGEX.replace(text, "\n")
+        if (text.contains("<title", ignoreCase = true)) text = EMPTY_TITLE_REGEX.replace(text, "\n")
+        if (text.contains("<item>", ignoreCase = true)) text = EMPTY_ITEM_REGEX.replace(text, "\n")
+        if (text.contains("<q", ignoreCase = true)) text = EMPTY_Q_REGEX.replace(text, "\n")
+        if (text.contains("<list>", ignoreCase = true)) text = EMPTY_LIST_REGEX.replace(text, "\n")
 
         // 20. Trim leading/trailing HTML formatting whitespace inside <p>, <title>, and <item>
         //     (preserve intentional leading tabs or 2+ space indentation on <p> when not preceded by an HTML newline)
-        text = TRIM_P_START_REGEX.replace(text, "<p>")
-        text = TRIM_P_END_REGEX.replace(text, "</p>")
-        text = TRIM_TITLE_START_REGEX.replace(text) { m -> m.groupValues[1] }
-        text = TRIM_TITLE_END_REGEX.replace(text, "</title>")
-        text = TRIM_ITEM_START_REGEX.replace(text, "<item>")
-        text = TRIM_ITEM_END_REGEX.replace(text, "</item>")
+        if (text.contains("<p>")) {
+            text = TRIM_P_START_REGEX.replace(text, "<p>")
+            text = TRIM_P_END_REGEX.replace(text, "</p>")
+        }
+        if (text.contains("<title")) {
+            text = TRIM_TITLE_START_REGEX.replace(text) { m -> m.groupValues[1] }
+            text = TRIM_TITLE_END_REGEX.replace(text, "</title>")
+        }
+        if (text.contains("<item>")) {
+            text = TRIM_ITEM_START_REGEX.replace(text, "<item>")
+            text = TRIM_ITEM_END_REGEX.replace(text, "</item>")
+        }
 
         // 21. Normalize all whitespace/indentation/CRLF between block tags to a single newline
         text = INTER_BLOCK_WS_REGEX.replace(text) { m -> "${m.groupValues[1]}\n" }
@@ -340,8 +411,8 @@ object OsisConverter {
 
         // 22. Restore <pre> blocks
         if (preBlocks.isNotEmpty()) {
-            for ((index, preOsis) in preBlocks.withIndex()) {
-                text = text.replace("$PRE_PLACEHOLDER_PREFIX$index$PRE_PLACEHOLDER_SUFFIX", preOsis)
+            text = PRE_PLACEHOLDER_REGEX.replace(text) { m ->
+                preBlocks[m.groupValues[1].toInt()]
             }
         }
 

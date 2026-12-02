@@ -71,6 +71,9 @@ object TtsMp3Encoder {
                         FileOutputStream(targetMp3).buffered().use { out ->
                             var leftover = 0
                             while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    throw InterruptedException("MP3 encoding cancelled")
+                                }
                                 val bytesRead = pcmStream.read(pcmBuffer, leftover, pcmBuffer.size - leftover)
                                 if (bytesRead < 0) {
                                     val aligned = leftover - (leftover % frameSize)
@@ -115,6 +118,9 @@ object TtsMp3Encoder {
                 targetMp3.delete()
                 Result.failure(RuntimeException("Encoded MP3 output is empty"))
             }
+        } catch (ie: InterruptedException) {
+            targetMp3.delete()
+            throw ie
         } catch (e: Exception) {
             targetMp3.delete()
             Result.failure(e)

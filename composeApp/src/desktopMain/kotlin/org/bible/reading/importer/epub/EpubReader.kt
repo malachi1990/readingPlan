@@ -33,6 +33,13 @@ class EpubImporter : BookImporter {
  */
 object EpubReader {
 
+    private val IGNORE_CASE_DOT_ALL = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    private val TITLE_TAG_REGEX = Regex("""<title[^>]*>(.*?)</title>""", IGNORE_CASE_DOT_ALL)
+    private val H1_TAG_REGEX = Regex("""<h1[^>]*>(.*?)</h1>""", IGNORE_CASE_DOT_ALL)
+    private val H2_TAG_REGEX = Regex("""<h2[^>]*>(.*?)</h2>""", IGNORE_CASE_DOT_ALL)
+    private val STRIP_TAGS_REGEX = Regex("""<[^>]*>""")
+    private val COLLAPSE_WS_REGEX = Regex("""\s+""")
+
     private val docBuilderFactory = DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = true
         isExpandEntityReferences = false
@@ -47,14 +54,15 @@ object EpubReader {
         require(file.exists()) { "EPUB file does not exist: ${file.absolutePath}" }
 
         ZipFile(file).use { zip ->
+            val caseInsensitiveIndex = lazy { buildLowercaseEntryIndex(zip) }
             // 1. Read META-INF/container.xml to find the OPF package file path
-            val opfPath = findOpfPath(zip)
+            val opfPath = findOpfPath(zip, caseInsensitiveIndex)
                 ?: throw IllegalArgumentException("Invalid EPUB: META-INF/container.xml not found or missing rootfile in ${file.name}")
 
             val opfBaseDir = getParentPath(opfPath)
 
             // 2. Read and parse OPF package file
-            val opfEntry = findEntryIgnoreCase(zip, opfPath)
+            val opfEntry = findEntryIgnoreCase(zip, opfPath, caseInsensitiveIndex)
                 ?: throw IllegalArgumentException("Invalid EPUB: Package document '$opfPath' not found in archive")
 
             val opfBytes = zip.getInputStream(opfEntry).use { it.readBytes() }
@@ -86,7 +94,7 @@ object EpubReader {
                 }
 
                 val fullPath = resolveRelativePath(opfBaseDir, cleanHref)
-                val entry = findEntryIgnoreCase(zip, fullPath) ?: continue
+                val entry = findEntryIgnoreCase(zip, fullPath, caseInsensitiveIndex) ?: continue
 
                 val content = zip.getInputStream(entry).use { stream ->
                     stream.readBytes().toString(StandardCharsets.UTF_8)
@@ -112,8 +120,8 @@ object EpubReader {
         }
     }
 
-    private fun findOpfPath(zip: ZipFile): String? {
-        val containerEntry = findEntryIgnoreCase(zip, "META-INF/container.xml") ?: return null
+    private fun findOpfPath(zip: ZipFile, caseInsensitiveIndex: Lazy<Map<String, ZipEntry>>): String? {
+        val containerEntry = findEntryIgnoreCase(zip, "META-INF/container.xml", caseInsensitiveIndex) ?: return null
         return zip.getInputStream(containerEntry).use { stream ->
             val doc = docBuilderFactory.newDocumentBuilder().parse(stream)
             val rootfileNodes = doc.getElementsByTagName("rootfile")
@@ -220,24 +228,21 @@ object EpubReader {
 
     private fun extractChapterTitle(htmlContent: String, fallbackNumber: Int): String {
         // 1. Try <title>...</title>
-        val titleMatch = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(htmlContent)
+        val titleMatch = TITLE_TAG_REGEX.find(htmlContent)
         val titleText = titleMatch?.groupValues?.get(1)?.let { stripTags(it).trim() }
         if (!titleText.isNullOrBlank() && !titleText.equals("Untitled", ignoreCase = true)) {
             return titleText
         }
 
         // 2. Try <h1>...</h1>
-        val h1Match = Regex("""<h1[^>]*>(.*?)</h1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(htmlContent)
+        val h1Match = H1_TAG_REGEX.find(htmlContent)
         val h1Text = h1Match?.groupValues?.get(1)?.let { stripTags(it).trim() }
         if (!h1Text.isNullOrBlank()) {
             return h1Text
         }
 
         // 3. Try <h2>...</h2>
-        val h2Match = Regex("""<h2[^>]*>(.*?)</h2>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(htmlContent)
+        val h2Match = H2_TAG_REGEX.find(htmlContent)
         val h2Text = h2Match?.groupValues?.get(1)?.let { stripTags(it).trim() }
         if (!h2Text.isNullOrBlank()) {
             return h2Text
@@ -247,10 +252,26 @@ object EpubReader {
     }
 
     private fun stripTags(html: String): String {
-        return html.replace(Regex("""<[^>]*>"""), " ").replace(Regex("""\s+"""), " ").trim()
+        return COLLAPSE_WS_REGEX.replace(STRIP_TAGS_REGEX.replace(html, " "), " ").trim()
     }
 
-    private fun findEntryIgnoreCase(zip: ZipFile, path: String): ZipEntry? {
+    private fun buildLowercaseEntryIndex(zip: ZipFile): Map<String, ZipEntry> {
+        val index = HashMap<String, ZipEntry>()
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            val entry = entries.nextElement()
+            index.putIfAbsent(entry.name.lowercase(), entry)
+            val normalized = entry.name.replace('\\', '/').lowercase()
+            index.putIfAbsent(normalized, entry)
+        }
+        return index
+    }
+
+    private fun findEntryIgnoreCase(
+        zip: ZipFile,
+        path: String,
+        caseInsensitiveIndex: Lazy<Map<String, ZipEntry>>
+    ): ZipEntry? {
         val exact = zip.getEntry(path)
         if (exact != null) return exact
 
@@ -258,14 +279,8 @@ object EpubReader {
         val exactNorm = zip.getEntry(normalized)
         if (exactNorm != null) return exactNorm
 
-        val entries = zip.entries()
-        while (entries.hasMoreElements()) {
-            val entry = entries.nextElement()
-            if (entry.name.equals(path, ignoreCase = true) || entry.name.replace('\\', '/').equals(normalized, ignoreCase = true)) {
-                return entry
-            }
-        }
-        return null
+        val map = caseInsensitiveIndex.value
+        return map[path.lowercase()] ?: map[normalized.lowercase()]
     }
 
     private fun getParentPath(path: String): String {

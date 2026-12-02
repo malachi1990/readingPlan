@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.bible.reading.dto.Reading
@@ -90,7 +91,11 @@ class SwordManager(
     }
 
     private val installManager = InstallManager()
-    val importService by lazy { BookImportService(this) }
+    @Volatile private var importServiceInitialized = false
+    val importService by lazy {
+        importServiceInitialized = true
+        BookImportService(this)
+    }
     private val moduleBooksCache = mutableMapOf<String, List<ModuleBook>>()
     private val chapterCache = object : LinkedHashMap<String, ChapterPassage>(MAX_CHAPTER_CACHE_ENTRIES, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ChapterPassage>): Boolean {
@@ -168,7 +173,25 @@ class SwordManager(
 
     fun refreshInstalledBooks() {
         configureBookPath()
+        val all = scanInstalledBooksFromDisk()
+        applyInstalledBooks(all)
+    }
 
+    /**
+     * Performs JSword's disk/registry book scan on [Dispatchers.IO] and applies observable
+     * Compose state updates on [Dispatchers.Main].
+     */
+    suspend fun refreshInstalledBooksAsync() {
+        val all = withContext(Dispatchers.IO) {
+            configureBookPath()
+            scanInstalledBooksFromDisk()
+        }
+        withContext(Dispatchers.Main) {
+            applyInstalledBooks(all)
+        }
+    }
+
+    private fun scanInstalledBooksFromDisk(): List<Book> {
         synchronized(moduleBooksCache) {
             moduleBooksCache.clear()
         }
@@ -178,15 +201,16 @@ class SwordManager(
         synchronized(keyContentCache) {
             keyContentCache.clear()
         }
-        installedBooks.clear()
-        installedBibles.clear()
-
-        val all = try {
+        return try {
             Books.installed().books
         } catch (_: Exception) {
-            emptyList<Book>()
+            emptyList()
         }
+    }
 
+    private fun applyInstalledBooks(all: List<Book>) {
+        installedBooks.clear()
+        installedBibles.clear()
         installedBooks.addAll(all)
 
         val bibles = all.filter { it.bookCategory == BookCategory.BIBLE }
@@ -209,6 +233,12 @@ class SwordManager(
             if (fallback != null && fallback.bookCategory == BookCategory.BIBLE && preferredInitials != null) {
                 saveSelectedBibleInitials(fallback.initials)
             }
+        }
+    }
+
+    fun close() {
+        if (importServiceInitialized) {
+            importService.close()
         }
     }
 
@@ -279,7 +309,7 @@ class SwordManager(
                 }
                 emptyList()
             } finally {
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     isReloadingBookList = false
                 }
             }
@@ -301,8 +331,8 @@ class SwordManager(
 
                 installer.install(book)
 
+                refreshInstalledBooksAsync()
                 withContext(Dispatchers.Main) {
-                    refreshInstalledBooks()
                     lastOperationMessage = "Successfully installed ${book.name} ($initials) to ~/.bibleReadingPlan"
                     isOperationSuccess = true
                     if (selectedBible == null && book.bookCategory == BookCategory.BIBLE) {
@@ -317,7 +347,7 @@ class SwordManager(
                 }
                 false
             } finally {
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     downloadingBookInitials.remove(initials)
                 }
             }
@@ -340,8 +370,8 @@ class SwordManager(
                     confFile.delete()
                 }
 
+                refreshInstalledBooksAsync()
                 withContext(Dispatchers.Main) {
-                    refreshInstalledBooks()
                     lastOperationMessage = "Uninstalled ${book.name} (${book.initials})"
                     isOperationSuccess = true
                 }
@@ -810,7 +840,7 @@ class SwordManager(
         }
     }
 
-    fun getBookKeys(book: Book, maxLimit: Int = 1000): List<Key> {
+    fun getBookKeys(book: Book, maxLimit: Int = Int.MAX_VALUE): List<Key> {
         val result = mutableListOf<Key>()
         val root = try {
             book.globalKeyList

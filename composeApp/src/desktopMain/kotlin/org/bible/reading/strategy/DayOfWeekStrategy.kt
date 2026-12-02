@@ -33,25 +33,27 @@ open class DayOfWeekStrategy(
     }
 
     override fun generateReadingPlan(startDate: LocalDate): ReadingPlan {
-        val readingsByDay = getReadings()
+        val readingsByDay = getReadingsDeque()
+        var remainingChapters = readingsByDay.values.sumOf { it.size }
         val dailyReadings = mutableListOf<DailyReading>()
         var currentDate = startDate
 
-        while (readingsByDay.values.any { it.isNotEmpty() }) {
+        while (remainingChapters > 0) {
             val targetChapters = chaptersPerDayOfWeek?.get(currentDate.dayOfWeek)
                 ?: if (currentDate.dayOfWeek == DayOfWeek.SUNDAY) chaptersOnSunday else chaptersPerDay
 
-            val currentReading = mutableListOf<Reading>()
+            val currentReading = ArrayList<Reading>(targetChapters.coerceAtLeast(0))
             var activeDay: DayOfWeek? = currentDate.dayOfWeek
 
-            while (currentReading.size < targetChapters && readingsByDay.values.any { it.isNotEmpty() }) {
+            while (currentReading.size < targetChapters && remainingChapters > 0) {
                 val pool = activeDay?.let { readingsByDay[it] }
                 if (pool != null && pool.isNotEmpty()) {
                     val needed = targetChapters - currentReading.size
                     val count = needed.coerceAtMost(pool.size)
                     for (i in 0 until count) {
-                        currentReading.add(pool.removeAt(0))
+                        currentReading.add(pool.removeFirst())
                     }
+                    remainingChapters -= count
                 } else {
                     activeDay = continuationStrategy.findNextDay(currentDate, readingsByDay)
                     if (activeDay == null || readingsByDay[activeDay]?.isEmpty() == true) {
@@ -69,11 +71,11 @@ open class DayOfWeekStrategy(
         return ReadingPlan(dailyReadings)
     }
 
-    private fun getReadings(): Map<DayOfWeek, MutableList<Reading>> {
-        val readingsByDay = EnumMap<DayOfWeek, MutableList<Reading>>(DayOfWeek::class.java)
+    private fun getReadingsDeque(): Map<DayOfWeek, ArrayDeque<Reading>> {
+        val readingsByDay = EnumMap<DayOfWeek, ArrayDeque<Reading>>(DayOfWeek::class.java)
         for (day in DayOfWeek.entries) {
             val books = booksByDay[day] ?: emptyList()
-            readingsByDay[day] = generateReadings(books)
+            readingsByDay[day] = ArrayDeque(generateReadings(books))
         }
         return readingsByDay
     }

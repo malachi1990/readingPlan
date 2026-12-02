@@ -71,6 +71,14 @@ class TextToSpeechIntegrationTest {
         assertTrue(formatted.contains("Chapter I - The City of Destruction"))
         assertTrue(formatted.contains("The Pilgrim's Progress"))
         assertTrue(formatted.contains("As I walked through the wilderness"))
+
+        val deduplicated = TtsTextCleaner.formatSectionForSpeech(
+            title = "Chapter I - The City of Destruction",
+            subtitle = "The Pilgrim's Progress",
+            text = "Chapter I - The City of Destruction\n\nAs I walked through the wilderness of this world..."
+        )
+        assertEquals(formatted, deduplicated)
+        assertEquals(1, Regex("Chapter I").findAll(deduplicated).count())
     }
 
     @Test
@@ -431,6 +439,63 @@ class TextToSpeechIntegrationTest {
             assertTrue(service.getCacheSizeBytes() <= 4_000L, "Cache size should be bounded <= 4000 bytes")
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testTtsCacheEvictsLegacyWavFilesAsWellAsMp3() {
+        val tempDir = Files.createTempDirectory("tts_legacy_wav_cache_test").toFile()
+        try {
+            val service = TtsService(tempDir, maxCacheBytes = 3_000L)
+            val legacyWav = File(service.cacheDir, "legacy_old.wav").apply {
+                writeBytes(ByteArray(2_000))
+                setLastModified(1_000L)
+            }
+            val recentMp3 = File(service.cacheDir, "recent.mp3").apply {
+                writeBytes(ByteArray(2_000))
+                setLastModified(5_000L)
+            }
+
+            service.enforceCacheLimit(excludeFile = recentMp3)
+
+            assertFalse(legacyWav.exists(), "Legacy cached .wav file should be evicted under cache cap")
+            assertTrue(recentMp3.exists(), "Excluded newest .mp3 file must remain")
+            assertTrue(service.getCacheSizeBytes() <= 3_000L)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testHasSpeakableTextMatchesCleanForSpeechParity() {
+        val samples = listOf(
+            "",
+            "   \n\t  ",
+            "*** --- ... !!!",
+            "In the beginning God created the heaven and the earth.",
+            "<w lemma=\"strong:H7225\">In</w>",
+            "<w lemma=\"strong:H7225\"></w>",
+            "[1] [a] {Heb. note}",
+            "[1] Hello",
+            "H7225 G1234",
+            "H7225 Grace",
+            "strong:H7225",
+            "--- 42 ---",
+            "§ ¶ • † ‡",
+            "<div><p>   </p></div>",
+            "<div><p>Amen.</p></div>",
+            "Psalm 119:105 — Thy word is a lamp unto my feet.",
+            "   ***   ",
+            "Εν αρχη ην ο λογος",
+            "בְּרֵאשִׁית"
+        )
+        for (sample in samples) {
+            val expected = TtsTextCleaner.cleanForSpeech(sample).any { it.isLetterOrDigit() }
+            assertEquals(
+                expected,
+                TtsTextCleaner.hasSpeakableText(sample),
+                "hasSpeakableText mismatch for input: '$sample'"
+            )
         }
     }
 

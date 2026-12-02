@@ -27,10 +27,12 @@ import org.bible.reading.dto.Bible
 import org.bible.reading.dto.BookCollection
 import org.bible.reading.dto.ExportFormat
 import org.bible.reading.strategy.ContinuationStrategyType
-import org.bible.reading.strategy.StrategyRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.bible.reading.ui.DailyReadingView
 import org.bible.reading.ui.DownloadBibleDialog
 import org.bible.reading.ui.FurtherStudyView
+import org.bible.reading.notes.ui.ManageNotesView
 import org.bible.reading.audio.ui.AudioPlayerBar
 import org.bible.reading.tts.ui.TtsSettingsDialog
 import org.bible.reading.ui.ImportQueueStatusChip
@@ -46,6 +48,8 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+
+private val PLAN_DATE_FORMATTER = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy")
 
 @Composable
 fun App(state: PlanState = remember { PlanState() }) {
@@ -72,34 +76,26 @@ fun App(state: PlanState = remember { PlanState() }) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        // Main Tabs: "Bible Reading plan" and "further study"
+                        // Main Tabs: "Bible Reading plan", "Further Study", and "Manage Notes"
                         TabRow(
-                            selectedTabIndex = if (state.currentTab == MainAppTab.READING_PLAN) 0 else 1,
-                            modifier = Modifier.width(440.dp),
+                            selectedTabIndex = MainAppTab.entries.indexOf(state.currentTab),
+                            modifier = Modifier.width(560.dp),
                             divider = {}
                         ) {
-                            Tab(
-                                selected = state.currentTab == MainAppTab.READING_PLAN,
-                                onClick = { state.currentTab = MainAppTab.READING_PLAN },
-                                text = {
-                                    Text(
-                                        text = "Bible Reading plan",
-                                        fontWeight = if (state.currentTab == MainAppTab.READING_PLAN) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 15.sp
-                                    )
-                                }
-                            )
-                            Tab(
-                                selected = state.currentTab == MainAppTab.FURTHER_STUDY,
-                                onClick = { state.currentTab = MainAppTab.FURTHER_STUDY },
-                                text = {
-                                    Text(
-                                        text = "Further Study",
-                                        fontWeight = if (state.currentTab == MainAppTab.FURTHER_STUDY) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 15.sp
-                                    )
-                                }
-                            )
+                            MainAppTab.entries.forEach { tab ->
+                                Tab(
+                                    selected = state.currentTab == tab,
+                                    onClick = { state.currentTab = tab },
+                                    text = {
+                                        Text(
+                                            text = tab.title,
+                                            fontWeight = if (state.currentTab == tab) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 15.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                )
+                            }
                         }
 
                         // Right side controls: Active Bible indicator & Add Books button
@@ -170,9 +166,25 @@ fun App(state: PlanState = remember { PlanState() }) {
                                 manager = state.swordManager,
                                 ttsService = state.ttsService,
                                 audioPlayer = state.audioService.player,
+                                audioService = state.audioService,
                                 sessionState = state.sessionReadingState,
+                                notesRepository = state.notesRepository,
                                 onOpenDownload = { state.openAddBooksDialog(0) },
                                 onOpenTtsSettings = { state.openAudioTtsSettingsDialog(0) }
+                            )
+                        }
+                        MainAppTab.MANAGE_NOTES -> {
+                            ManageNotesView(
+                                notesRepository = state.notesRepository,
+                                installedBooks = state.swordManager.installedBooks,
+                                onOpenInFurtherStudy = { book ->
+                                    state.swordManager.pendingStudyModule = book
+                                    state.sessionReadingState.furtherStudyIsNotesMode = true
+                                    state.currentTab = MainAppTab.FURTHER_STUDY
+                                },
+                                onGoToFurtherStudy = {
+                                    state.currentTab = MainAppTab.FURTHER_STUDY
+                                }
                             )
                         }
                     }
@@ -364,8 +376,6 @@ private fun StrategySelectionSection(state: PlanState) {
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold
         )
-
-        val customStrategies = StrategyRegistry.getAllCustomStrategies()
 
         PlanStrategyChoice.entries.forEach { choice ->
             Row(
@@ -1053,7 +1063,6 @@ private fun StartDateSection(state: PlanState) {
 @Composable
 private fun PlanResultsSection(state: PlanState) {
     val plan = state.readingPlan
-    val dateFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy")
     var showSaveDialog by remember { mutableStateOf(false) }
 
     // Save-to-file dialog
@@ -1094,9 +1103,12 @@ private fun PlanResultsSection(state: PlanState) {
             }
         }
     } else {
-        val totalChapters = plan.readings.sumOf { it.reading.size }
-        val startDateStr = plan.readings.firstOrNull()?.date?.format(dateFormatter) ?: "N/A"
-        val endDateStr = plan.readings.lastOrNull()?.date?.format(dateFormatter) ?: "N/A"
+        val (totalChapters, startDateStr, endDateStr) = remember(plan) {
+            val total = plan.readings.sumOf { it.reading.size }
+            val start = plan.readings.firstOrNull()?.date?.format(PLAN_DATE_FORMATTER) ?: "N/A"
+            val end = plan.readings.lastOrNull()?.date?.format(PLAN_DATE_FORMATTER) ?: "N/A"
+            Triple(total, start, end)
+        }
 
         val filteredReadings = remember(plan, state.planSearchQuery) {
             if (state.planSearchQuery.isBlank()) {
@@ -1209,7 +1221,21 @@ private fun PlanResultsSection(state: PlanState) {
             }
 
             // ── Daily reading cards ───────────────────────────────────────────
-            itemsIndexed(filteredReadings) { _, daily ->
+            itemsIndexed(
+                items = filteredReadings,
+                key = { _, daily -> daily.date }
+            ) { _, daily ->
+                val formattedDayDate = remember(daily.date) { daily.date.format(PLAN_DATE_FORMATTER) }
+                val hasDayAudio = remember(daily, state.audioService.totalChaptersMatched) {
+                    state.audioService.hasAudioForDailyReading(daily)
+                }
+                val groupedText = remember(daily) {
+                    daily.reading.groupBy { it.book }
+                        .entries.joinToString(" • ") { entry ->
+                            val chapters = entry.value.map { it.chapterNumber }
+                            "${entry.key} ${formatChapterRanges(chapters)}"
+                        }
+                }
                 ElevatedCard(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1224,7 +1250,7 @@ private fun PlanResultsSection(state: PlanState) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = daily.date.format(dateFormatter),
+                                text = formattedDayDate,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
@@ -1238,7 +1264,7 @@ private fun PlanResultsSection(state: PlanState) {
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                if (state.audioService.hasAudioForDailyReading(daily)) {
+                                if (hasDayAudio) {
                                     FilledTonalButton(
                                         onClick = { state.audioService.playDailyReading(daily) },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -1258,11 +1284,6 @@ private fun PlanResultsSection(state: PlanState) {
                             }
                         }
                         Spacer(Modifier.height(4.dp))
-                        val groupedText = daily.reading.groupBy { it.book }
-                            .entries.joinToString(" • ") { entry ->
-                                val chapters = entry.value.map { it.chapterNumber }
-                                "${entry.key} ${formatChapterRanges(chapters)}"
-                            }
                         Text(
                             text = groupedText,
                             style = MaterialTheme.typography.bodyMedium
@@ -1290,6 +1311,7 @@ private fun PlanResultsSection(state: PlanState) {
 
 @Composable
 private fun SavePlanToFileDialog(state: PlanState, onDismiss: () -> Unit) {
+    val coroutineScope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1377,11 +1399,14 @@ private fun SavePlanToFileDialog(state: PlanState, onDismiss: () -> Unit) {
                         if (state.isSaveSuccess && state.lastSavedFile != null) {
                             TextButton(
                                 onClick = {
-                                    try {
-                                        if (Desktop.isDesktopSupported()) {
-                                            Desktop.getDesktop().open(state.lastSavedFile)
-                                        }
-                                    } catch (_: Exception) {}
+                                    val targetFile = state.lastSavedFile ?: return@TextButton
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        try {
+                                            if (Desktop.isDesktopSupported()) {
+                                                Desktop.getDesktop().open(targetFile)
+                                            }
+                                        } catch (_: Exception) {}
+                                    }
                                 },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                             ) {

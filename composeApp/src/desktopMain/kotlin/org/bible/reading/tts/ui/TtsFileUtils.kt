@@ -35,14 +35,18 @@ object TtsFileUtils {
     ) {
         try {
             val dialog = FileDialog(null as Frame?, "Save Audio As (MP3)", FileDialog.SAVE)
-            dialog.file = normalizeSaveAudioFilename(defaultFilename)
-            dialog.isVisible = true
+            try {
+                dialog.file = normalizeSaveAudioFilename(defaultFilename)
+                dialog.isVisible = true
 
-            val file = dialog.file
-            val dir = dialog.directory
-            if (file != null && dir != null) {
-                val finalName = normalizeSaveAudioFilename(file)
-                onFileSelected(File(dir, finalName))
+                val file = dialog.file
+                val dir = dialog.directory
+                if (file != null && dir != null) {
+                    val finalName = normalizeSaveAudioFilename(file)
+                    onFileSelected(File(dir, finalName))
+                }
+            } finally {
+                dialog.dispose()
             }
         } catch (e: Exception) {
             println("Error opening save audio dialog: ${e.message}")
@@ -59,21 +63,25 @@ object TtsFileUtils {
     ) {
         try {
             val dialog = FileDialog(null as Frame?, title, FileDialog.LOAD)
-            if (!allowedExtensions.isNullOrEmpty()) {
-                dialog.setFilenameFilter { _, name ->
-                    val ext = name.substringAfterLast('.', "").lowercase()
-                    allowedExtensions.contains(ext)
+            try {
+                if (!allowedExtensions.isNullOrEmpty()) {
+                    dialog.setFilenameFilter { _, name ->
+                        val ext = name.substringAfterLast('.', "").lowercase()
+                        allowedExtensions.contains(ext)
+                    }
                 }
-            }
-            dialog.isVisible = true
+                dialog.isVisible = true
 
-            val file = dialog.file
-            val dir = dialog.directory
-            if (file != null && dir != null) {
-                val selected = File(dir, file)
-                if (selected.exists()) {
-                    onFileSelected(selected)
+                val file = dialog.file
+                val dir = dialog.directory
+                if (file != null && dir != null) {
+                    val selected = File(dir, file)
+                    if (selected.exists()) {
+                        onFileSelected(selected)
+                    }
                 }
+            } finally {
+                dialog.dispose()
             }
         } catch (e: Exception) {
             println("Error opening file dialog: ${e.message}")

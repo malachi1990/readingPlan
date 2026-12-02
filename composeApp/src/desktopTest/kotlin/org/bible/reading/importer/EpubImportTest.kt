@@ -400,8 +400,12 @@ class EpubImportTest {
 
         val osisSection = OsisConverter.toOsisSection(chapter)
 
-        // 1. Title has canonical="true" and newline separation
-        assertTrue(osisSection.contains("<title canonical=\"true\" level=\"1\">Formatting Chapter</title>"))
+        // 1. Default section conversion (for SwordGenBookWriter) must not synthesize <title> when absent in HTML
+        assertFalse(osisSection.contains("<title"))
+
+        // Standalone full OSIS export still includes fallback title when requested
+        val osisSectionWithFallback = OsisConverter.toOsisSection(chapter, includeFallbackTitle = true)
+        assertTrue(osisSectionWithFallback.contains("<title canonical=\"true\" level=\"1\">Formatting Chapter</title>"))
 
         // 2. Tabs preserved
         assertTrue(osisSection.contains("\tdef foo():") || osisSection.contains("&#9;def foo():"))

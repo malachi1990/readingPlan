@@ -7,6 +7,9 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.bible.reading.audio.model.AudioTrack
@@ -22,6 +25,7 @@ import org.bible.reading.dto.Bible
 import org.bible.reading.dto.DailyReading
 import org.bible.reading.dto.Reading
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Service coordinating audio Bible preferences, file scanning/indexing according to
@@ -29,8 +33,11 @@ import java.io.File
  */
 class AudioBibleService(
     val appDir: File,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default)
+    scope: CoroutineScope? = null
 ) {
+    private val ownsScope: Boolean = scope == null
+    private val scope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     private val preferencesManager = AudioPreferencesManager(appDir)
 
     var preferences by mutableStateOf(preferencesManager.loadPreferences())
@@ -63,7 +70,11 @@ class AudioBibleService(
     var totalBooksMatched by mutableIntStateOf(0)
         private set
 
+    val isConfigured: Boolean
+        get() = preferences.audioDirectory.isNotBlank() && totalChaptersMatched > 0
+
     private var rescanJob: Job? = null
+    private val scanGeneration = AtomicLong(0L)
 
     init {
         player.onPlaybackSpeedChanged = { speed ->
@@ -73,12 +84,14 @@ class AudioBibleService(
                 preferencesManager.savePreferences(updated)
             }
         }
-        applyPreferences(preferences)
+        applyPreferences(preferences, persist = false)
     }
 
-    fun applyPreferences(newPrefs: AudioPreferences) {
+    fun applyPreferences(newPrefs: AudioPreferences, persist: Boolean = true) {
         preferences = newPrefs
-        preferencesManager.savePreferences(newPrefs)
+        if (persist) {
+            preferencesManager.savePreferences(newPrefs)
+        }
         player.setVolumeLevel(newPrefs.volume)
         player.setPlaybackSpeed(newPrefs.playbackSpeed)
         player.autoPlayNext = newPrefs.autoPlayNext
@@ -115,67 +128,77 @@ class AudioBibleService(
     }
 
     suspend fun rescan() = withContext(Dispatchers.IO) {
+        val myGen = scanGeneration.incrementAndGet()
         isScanning = true
+        try {
+            val dirPath = preferences.audioDirectory
+            if (dirPath.isBlank()) {
+                synchronized(audioIndex) { audioIndex.clear() }
+                totalAudioFilesFound = 0
+                totalChaptersMatched = 0
+                totalBooksMatched = 0
+                return@withContext
+            }
 
-        val dirPath = preferences.audioDirectory
-        if (dirPath.isBlank()) {
-            synchronized(audioIndex) { audioIndex.clear() }
-            totalAudioFilesFound = 0
-            totalChaptersMatched = 0
-            totalBooksMatched = 0
-            isScanning = false
-            return@withContext
-        }
+            val dir = File(dirPath)
+            if (!dir.exists() || !dir.isDirectory) {
+                synchronized(audioIndex) { audioIndex.clear() }
+                totalAudioFilesFound = 0
+                totalChaptersMatched = 0
+                totalBooksMatched = 0
+                return@withContext
+            }
 
-        val dir = File(dirPath)
-        if (!dir.exists() || !dir.isDirectory) {
-            synchronized(audioIndex) { audioIndex.clear() }
-            totalAudioFilesFound = 0
-            totalChaptersMatched = 0
-            totalBooksMatched = 0
-            isScanning = false
-            return@withContext
-        }
+            val supportedExtensions = AudioCodecRegistry.getSupportedExtensions()
+            val foundFiles = mutableListOf<File>()
+            val visitedDirs = HashSet<String>()
 
-        val supportedExtensions = AudioCodecRegistry.getSupportedExtensions()
-        val foundFiles = mutableListOf<File>()
-
-        fun walkDir(current: File) {
-            val children = current.listFiles() ?: return
-            for (child in children) {
-                if (child.isDirectory) {
-                    walkDir(child)
-                } else if (child.isFile) {
-                    val ext = child.extension.lowercase()
-                    if (supportedExtensions.contains(ext)) {
-                        foundFiles.add(child)
+            fun walkDir(current: File) {
+                coroutineContext.ensureActive()
+                val canonical = try { current.canonicalPath } catch (_: Exception) { current.absolutePath }
+                if (!visitedDirs.add(canonical)) return
+                val children = current.listFiles() ?: return
+                for (child in children) {
+                    coroutineContext.ensureActive()
+                    if (child.isDirectory) {
+                        walkDir(child)
+                    } else if (child.isFile) {
+                        val ext = child.extension.lowercase()
+                        if (supportedExtensions.contains(ext)) {
+                            foundFiles.add(child)
+                        }
                     }
                 }
             }
-        }
 
-        walkDir(dir)
-        totalAudioFilesFound = foundFiles.size
+            walkDir(dir)
+            coroutineContext.ensureActive()
+            totalAudioFilesFound = foundFiles.size
 
-        val strategy = currentStrategy
-        val matchedBooks = mutableSetOf<Bible>()
-        val newIndex = mutableMapOf<Pair<Bible, Int>, File>()
+            val strategy = currentStrategy
+            val matchedBooks = mutableSetOf<Bible>()
+            val newIndex = mutableMapOf<Pair<Bible, Int>, File>()
 
-        for (file in foundFiles) {
-            val match = strategy.parse(file)
-            if (match != null) {
-                newIndex[match.book to match.chapter] = match.file
-                matchedBooks.add(match.book)
+            for (file in foundFiles) {
+                coroutineContext.ensureActive()
+                val match = strategy.parse(file)
+                if (match != null) {
+                    newIndex[match.book to match.chapter] = match.file
+                    matchedBooks.add(match.book)
+                }
+            }
+
+            synchronized(audioIndex) {
+                audioIndex.clear()
+                audioIndex.putAll(newIndex)
+                totalChaptersMatched = audioIndex.size
+                totalBooksMatched = matchedBooks.size
+            }
+        } finally {
+            if (scanGeneration.get() == myGen) {
+                isScanning = false
             }
         }
-
-        synchronized(audioIndex) {
-            audioIndex.clear()
-            audioIndex.putAll(newIndex)
-            totalChaptersMatched = audioIndex.size
-            totalBooksMatched = matchedBooks.size
-        }
-        isScanning = false
     }
 
     fun findTrack(book: Bible, chapter: Int): AudioTrack? {
@@ -224,6 +247,15 @@ class AudioBibleService(
         val track = findTrackForReading(reading)
         if (track != null) {
             player.playTrack(track)
+        }
+    }
+
+    fun release() {
+        rescanJob?.cancel()
+        rescanJob = null
+        player.release()
+        if (ownsScope) {
+            scope.cancel()
         }
     }
 }

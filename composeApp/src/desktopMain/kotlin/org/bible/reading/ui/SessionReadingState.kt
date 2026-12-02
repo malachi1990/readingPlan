@@ -3,12 +3,14 @@ package org.bible.reading.ui
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import java.time.LocalDate
 
 data class SessionScrollPosition(
@@ -25,15 +27,31 @@ data class FurtherStudyModulePosition(
     val selectedKeyName: String? = null
 )
 
+enum class BibleChapterListenMode(val displayName: String) {
+    AUDIO_BIBLE("Audio Bible"),
+    TEXT_TO_SPEECH("Text to Speech")
+}
+
 /**
  * Tracks in-session reading progress (active module, book/chapter or section,
  * and exact scroll position per section) so switching tabs or returning to a
  * previously visited section resumes right where the user left off.
  */
 class SessionReadingState {
+    companion object {
+        private const val MAX_SESSION_MAP_ENTRIES = 256
+
+        private fun <K, V> boundedLruMap(maxEntries: Int = MAX_SESSION_MAP_ENTRIES): MutableMap<K, V> =
+            object : LinkedHashMap<K, V>(32, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>): Boolean {
+                    return size > maxEntries
+                }
+            }
+    }
+
     // DailyReadingView state
-    private val dailySelectedIndexByDate = mutableMapOf<LocalDate, Int>()
-    private val dailyScrollPositions = mutableMapOf<String, SessionScrollPosition>()
+    private val dailySelectedIndexByDate = boundedLruMap<LocalDate, Int>()
+    private val dailyScrollPositions = boundedLruMap<String, SessionScrollPosition>()
 
     // BibleReadingPlanView state
     var readingPlanConfigScrollValue: Int = 0
@@ -47,9 +65,10 @@ class SessionReadingState {
     var furtherStudyIsNotesMode: Boolean = false
     var furtherStudyFontSizeSp: Int = 16
     var furtherStudyGenBookSearchQuery: String = ""
+    var furtherStudyListenMode: BibleChapterListenMode = BibleChapterListenMode.TEXT_TO_SPEECH
 
-    private val furtherStudyModulePositions = mutableMapOf<String, FurtherStudyModulePosition>()
-    private val furtherStudyScrollPositions = mutableMapOf<String, SessionScrollPosition>()
+    private val furtherStudyModulePositions = boundedLruMap<String, FurtherStudyModulePosition>()
+    private val furtherStudyScrollPositions = boundedLruMap<String, SessionScrollPosition>()
 
     fun dailySectionKey(date: LocalDate, readingIndex: Int): String =
         "daily|$date|$readingIndex"
@@ -148,11 +167,23 @@ fun rememberTrackedLazyListState(
         )
     }
     LaunchedEffect(listState, sectionKey) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+        snapshotFlow {
+            if (listState.isScrollInProgress) {
+                null
+            } else {
+                listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            }
+        }
+            .filterNotNull()
             .distinctUntilChanged()
             .collect { (index, offset) ->
                 latestOnSave(index, offset)
             }
+    }
+    DisposableEffect(listState, sectionKey) {
+        onDispose {
+            latestOnSave(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        }
     }
     return listState
 }
@@ -167,11 +198,17 @@ fun rememberTrackedScrollState(
     val saved = remember(sectionKey) { initialValue() }
     val scrollState = remember(sectionKey) { ScrollState(initial = saved) }
     LaunchedEffect(scrollState, sectionKey) {
-        snapshotFlow { scrollState.value }
+        snapshotFlow { if (scrollState.isScrollInProgress) null else scrollState.value }
+            .filterNotNull()
             .distinctUntilChanged()
             .collect { value ->
                 latestOnSave(value)
             }
+    }
+    DisposableEffect(scrollState, sectionKey) {
+        onDispose {
+            latestOnSave(scrollState.value)
+        }
     }
     return scrollState
 }

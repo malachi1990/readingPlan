@@ -1,6 +1,12 @@
 package org.bible.reading.tts
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
@@ -9,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
 class PiperManager(private val appDir: File) {
@@ -31,6 +38,9 @@ class PiperManager(private val appDir: File) {
     private var cachedPathResult: File? = null
     @Volatile
     private var cachedPathCheckedAtMs: Long = 0L
+
+    private val binaryDownloadMutex = Mutex()
+    private val voiceDownloadMutexes = ConcurrentHashMap<String, Mutex>()
 
     /**
      * Resolves the executable binary for Piper:
@@ -94,43 +104,49 @@ class PiperManager(private val appDir: File) {
      * Downloads and extracts Piper standalone binary into ~/.bibleReadingPlan/tts/piper
      */
     suspend fun downloadBinary(onProgress: (Float) -> Unit = {}): Result<File> = withContext(Dispatchers.IO) {
-        val downloadUrl = getBinaryDownloadUrl()
-            ?: return@withContext Result.failure(IllegalStateException("Unsupported OS/architecture: $osName $osArch"))
+        binaryDownloadMutex.withLock {
+            findExecutable()?.let { return@withLock Result.success(it) }
+            val downloadUrl = getBinaryDownloadUrl()
+                ?: return@withLock Result.failure(IllegalStateException("Unsupported OS/architecture: $osName $osArch"))
 
-        val isZip = downloadUrl.endsWith(".zip")
-        val tempArchive = File(ttsDir, "piper_download_temp" + (if (isZip) ".zip" else ".tar.gz"))
+            val isZip = downloadUrl.endsWith(".zip")
+            val tempArchive = File(ttsDir, "piper_download_temp" + (if (isZip) ".zip" else ".tar.gz"))
 
-        try {
-            downloadWithProgress(downloadUrl, tempArchive, onProgress)
+            try {
+                downloadWithProgress(downloadUrl, tempArchive, onProgress)
 
-            if (isZip) {
-                extractZip(tempArchive, piperDir)
-            } else {
-                extractTarGz(tempArchive, piperDir)
+                if (isZip) {
+                    extractZip(tempArchive, piperDir)
+                } else {
+                    extractTarGz(tempArchive, piperDir)
+                }
+
+                // Invalidate cached PATH lookup after installing local binary
+                cachedPathCheckedAtMs = 0L
+
+                // Set executable permission on binaries
+                val binary = findExecutable()
+                if (binary != null && !isWindows) {
+                    binary.setExecutable(true, false)
+                    val phonemize = File(binary.parentFile, "piper_phonemize")
+                    if (phonemize.exists()) phonemize.setExecutable(true, false)
+                }
+
+                tempArchive.delete()
+
+                val resolved = findExecutable()
+                if (resolved != null) {
+                    Result.success(resolved)
+                } else {
+                    Result.failure(IllegalStateException("Piper extracted successfully but executable not found."))
+                }
+            } catch (ce: CancellationException) {
+                tempArchive.delete()
+                throw ce
+            } catch (e: Exception) {
+                tempArchive.delete()
+                Result.failure(e)
             }
-
-            // Invalidate cached PATH lookup after installing local binary
-            cachedPathCheckedAtMs = 0L
-
-            // Set executable permission on binaries
-            val binary = findExecutable()
-            if (binary != null && !isWindows) {
-                binary.setExecutable(true, false)
-                val phonemize = File(binary.parentFile, "piper_phonemize")
-                if (phonemize.exists()) phonemize.setExecutable(true, false)
-            }
-
-            tempArchive.delete()
-
-            val resolved = findExecutable()
-            if (resolved != null) {
-                Result.success(resolved)
-            } else {
-                Result.failure(IllegalStateException("Piper extracted successfully but executable not found."))
-            }
-        } catch (e: Exception) {
-            tempArchive.delete()
-            Result.failure(e)
         }
     }
 
@@ -148,39 +164,50 @@ class PiperManager(private val appDir: File) {
      * Downloads voice model .onnx and .onnx.json into ~/.bibleReadingPlan/tts/voices
      */
     suspend fun downloadVoice(voice: TtsVoice, onProgress: (Float) -> Unit = {}): Result<Unit> = withContext(Dispatchers.IO) {
-        if (voice.downloadUrl.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("Voice has no download URL"))
-        }
-
-        val modelFile = File(voicesDir, voice.modelFileName)
-        val configFile = File(voicesDir, voice.configFileName)
-        val tempModel = File(voicesDir, "${voice.modelFileName}.tmp")
-        val tempConfig = File(voicesDir, "${voice.configFileName}.tmp")
-
-        try {
-            // Download model (accounts for 95% of progress)
-            downloadWithProgress(voice.downloadUrl, tempModel) { frac ->
-                onProgress(frac * 0.95f)
+        val voiceMutex = voiceDownloadMutexes.computeIfAbsent(voice.id) { Mutex() }
+        voiceMutex.withLock {
+            if (isVoiceDownloaded(voice)) {
+                onProgress(1.0f)
+                return@withLock Result.success(Unit)
+            }
+            if (voice.downloadUrl.isBlank()) {
+                return@withLock Result.failure(IllegalArgumentException("Voice has no download URL"))
             }
 
-            // Download config (remaining 5%)
-            if (voice.configDownloadUrl.isNotBlank()) {
-                downloadWithProgress(voice.configDownloadUrl, tempConfig) { frac ->
-                    onProgress(0.95f + (frac * 0.05f))
+            val modelFile = File(voicesDir, voice.modelFileName)
+            val configFile = File(voicesDir, voice.configFileName)
+            val tempModel = File(voicesDir, "${voice.modelFileName}.tmp")
+            val tempConfig = File(voicesDir, "${voice.configFileName}.tmp")
+
+            try {
+                // Download model (accounts for 95% of progress)
+                downloadWithProgress(voice.downloadUrl, tempModel) { frac ->
+                    onProgress(frac * 0.95f)
                 }
-            }
 
-            tempModel.renameTo(modelFile)
-            if (tempConfig.exists()) {
-                tempConfig.renameTo(configFile)
-            }
+                // Download config (remaining 5%)
+                if (voice.configDownloadUrl.isNotBlank()) {
+                    downloadWithProgress(voice.configDownloadUrl, tempConfig) { frac ->
+                        onProgress(0.95f + (frac * 0.05f))
+                    }
+                }
 
-            onProgress(1.0f)
-            Result.success(Unit)
-        } catch (e: Exception) {
-            tempModel.delete()
-            tempConfig.delete()
-            Result.failure(e)
+                tempModel.renameTo(modelFile)
+                if (tempConfig.exists()) {
+                    tempConfig.renameTo(configFile)
+                }
+
+                onProgress(1.0f)
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                tempModel.delete()
+                tempConfig.delete()
+                throw ce
+            } catch (e: Exception) {
+                tempModel.delete()
+                tempConfig.delete()
+                Result.failure(e)
+            }
         }
     }
 
@@ -247,6 +274,7 @@ class PiperManager(private val appDir: File) {
         try {
             val processBuilder = ProcessBuilder(cmd)
             processBuilder.directory(binDir)
+            processBuilder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
 
             // Setup shared library path for onnxruntime and piper_phonemize
             val env = processBuilder.environment()
@@ -257,16 +285,47 @@ class PiperManager(private val appDir: File) {
             env["DYLD_LIBRARY_PATH"] = if (existingDyld.isNullOrBlank()) binDirPath else "$binDirPath:$existingDyld"
 
             val process = processBuilder.start()
-
-            // Feed text into stdin
-            process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write(text)
-                writer.flush()
+            val stderrBuilder = StringBuilder()
+            val stderrThread = Thread({
+                try {
+                    process.errorStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val buf = CharArray(1024)
+                        var n: Int
+                        while (reader.read(buf).also { n = it } != -1) {
+                            synchronized(stderrBuilder) {
+                                if (stderrBuilder.length < 16_384) {
+                                    val remaining = 16_384 - stderrBuilder.length
+                                    stderrBuilder.append(buf, 0, minOf(n, remaining))
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }, "PiperStderrDrain").apply {
+                isDaemon = true
+                start()
             }
 
-            val exitCode = process.waitFor()
+            val exitCode = try {
+                runInterruptible {
+                    // Feed text into stdin
+                    process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(text)
+                        writer.flush()
+                    }
+                    process.waitFor()
+                }
+            } finally {
+                if (process.isAlive) {
+                    process.destroyForcibly()
+                }
+            }
+            try {
+                stderrThread.join(1_000L)
+            } catch (_: InterruptedException) {}
+
             if (exitCode != 0) {
-                val errText = process.errorStream.bufferedReader().readText()
+                val errText = synchronized(stderrBuilder) { stderrBuilder.toString().trim() }
                 return@withContext Result.failure(RuntimeException("Piper exited with code $exitCode: $errText"))
             }
 
@@ -275,57 +334,75 @@ class PiperManager(private val appDir: File) {
             }
 
             Result.success(outputWav)
+        } catch (ce: CancellationException) {
+            if (outputWav.exists()) outputWav.delete()
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    private fun downloadWithProgress(
+    private suspend fun downloadWithProgress(
         urlStr: String,
         targetFile: File,
         onProgress: (Float) -> Unit
     ) {
         val url = URL(urlStr)
         var connection = url.openConnection() as HttpURLConnection
-        connection.instanceFollowRedirects = true
-        connection.connectTimeout = 15000
-        connection.readTimeout = 30000
-
-        var status = connection.responseCode
-        if (status == HttpURLConnection.HTTP_MOVED_TEMP ||
-            status == HttpURLConnection.HTTP_MOVED_PERM ||
-            status == 307 || status == 308
-        ) {
-            val newUrl = connection.getHeaderField("Location")
-            connection = URL(newUrl).openConnection() as HttpURLConnection
+        try {
             connection.instanceFollowRedirects = true
             connection.connectTimeout = 15000
             connection.readTimeout = 30000
-            status = connection.responseCode
-        }
 
-        if (status !in 200..299) {
-            throw IllegalStateException("Failed to download: HTTP $status from $urlStr")
-        }
-
-        val totalLength = connection.contentLengthLong
-        targetFile.parentFile?.mkdirs()
-
-        connection.inputStream.use { input ->
-            FileOutputStream(targetFile).use { output ->
-                val buffer = ByteArray(32 * 1024)
-                var bytesRead: Int
-                var totalRead = 0L
-
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    output.write(buffer, 0, bytesRead)
-                    totalRead += bytesRead
-                    if (totalLength > 0) {
-                        onProgress((totalRead.toFloat() / totalLength).coerceIn(0f, 1f))
-                    }
-                }
-                output.flush()
+            var status = connection.responseCode
+            if (status == HttpURLConnection.HTTP_MOVED_TEMP ||
+                status == HttpURLConnection.HTTP_MOVED_PERM ||
+                status == 307 || status == 308
+            ) {
+                val newUrl = connection.getHeaderField("Location")
+                connection.disconnect()
+                connection = URL(newUrl).openConnection() as HttpURLConnection
+                connection.instanceFollowRedirects = true
+                connection.connectTimeout = 15000
+                connection.readTimeout = 30000
+                status = connection.responseCode
             }
+
+            if (status !in 200..299) {
+                throw IllegalStateException("Failed to download: HTTP $status from $urlStr")
+            }
+
+            val totalLength = connection.contentLengthLong
+            targetFile.parentFile?.mkdirs()
+
+            val ctx = currentCoroutineContext()
+            connection.inputStream.use { input ->
+                FileOutputStream(targetFile).use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    var bytesRead: Int
+                    var totalRead = 0L
+                    var lastReportedProgress = -1f
+                    var lastReportTimeMs = 0L
+
+                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                        ctx.ensureActive()
+                        output.write(buffer, 0, bytesRead)
+                        totalRead += bytesRead
+                        if (totalLength > 0) {
+                            val progress = (totalRead.toFloat() / totalLength).coerceIn(0f, 1f)
+                            val now = System.currentTimeMillis()
+                            if (progress >= 1.0f || progress - lastReportedProgress >= 0.01f || now - lastReportTimeMs >= 100L) {
+                                lastReportedProgress = progress
+                                lastReportTimeMs = now
+                                onProgress(progress)
+                            }
+                        }
+                    }
+                    output.flush()
+                }
+            }
+        } finally {
+            connection.disconnect()
         }
     }
 

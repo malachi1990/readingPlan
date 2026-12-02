@@ -31,6 +31,7 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
     override var isPaused: Boolean = false
         private set
 
+    @Volatile
     override var durationMs: Long = -1L
         private set
 
@@ -40,13 +41,16 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
     private val currentPositionAtomic = AtomicLong(0L)
     private val pendingSeekMs = AtomicLong(-1L)
     private val isStopped = AtomicBoolean(false)
+    private val pauseLock = Object()
 
+    @Volatile
     private var currentVolume: Float = 0.85f
 
     @Volatile
     private var currentPlaybackSpeed: Float = 1.0f
 
     private var playbackThread: Thread? = null
+    @Volatile
     private var line: SourceDataLine? = null
 
     private var onCompletion: (() -> Unit)? = null
@@ -94,6 +98,9 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
     override fun resume() {
         if (!isPlaying || !isPaused) return
         isPaused = false
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
         try {
             line?.start()
         } catch (_: Exception) {}
@@ -103,6 +110,9 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
         isStopped.set(true)
         isPlaying = false
         isPaused = false
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
         try {
             line?.stop()
             line?.flush()
@@ -114,6 +124,9 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
         val target = positionMs.coerceAtLeast(0L)
         currentPositionAtomic.set(target)
         pendingSeekMs.set(target)
+        synchronized(pauseLock) {
+            pauseLock.notifyAll()
+        }
     }
 
     override fun setVolume(volume: Float) {
@@ -175,6 +188,8 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
             val rawBufferSize = ((sampleRate * frameBytes * 0.15).toInt() / frameBytes) * frameBytes
             val lineBufferSize = rawBufferSize.coerceIn(8192, 32768).let { it - (it % frameBytes) }
 
+            if (isStopped.get()) return
+
             val dataLine = AudioSystem.getLine(info) as SourceDataLine
             dataLine.open(decodedFormat, lineBufferSize)
             applyVolume(dataLine, currentVolume)
@@ -189,36 +204,43 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
             val stretcher = PcmTimeStretcher(sampleRate.toInt().coerceAtLeast(8000), channels)
 
             fun applySeek(seekTargetMs: Long) {
-                try {
-                    activePcmIn.close()
-                    audioIn?.close()
-                } catch (_: Exception) {}
-
-                val newAudioIn = AudioSystem.getAudioInputStream(file)
-                audioIn = newAudioIn
-                val newPcmIn = AudioSystem.getAudioInputStream(decodedFormat, newAudioIn)
-                pcmIn = newPcmIn
-                activePcmIn = newPcmIn
-                dataLine.flush()
-                stretcher.reset()
-
                 val rawTargetBytes = (seekTargetMs * bytesPerMs).toLong()
                 val targetBytes = if (frameBytes > 0) rawTargetBytes - (rawTargetBytes % frameBytes) else rawTargetBytes
 
-                var remainingToSkip = targetBytes
-                val skipBuffer = ByteArray(readChunkSize)
+                dataLine.flush()
+                stretcher.reset()
+
+                var remainingToSkip: Long
+                if (targetBytes >= totalBytesRead) {
+                    remainingToSkip = targetBytes - totalBytesRead
+                } else {
+                    try {
+                        activePcmIn.close()
+                        audioIn?.close()
+                    } catch (_: Exception) {}
+
+                    val newAudioIn = AudioSystem.getAudioInputStream(file)
+                    audioIn = newAudioIn
+                    val newPcmIn = AudioSystem.getAudioInputStream(decodedFormat, newAudioIn)
+                    pcmIn = newPcmIn
+                    activePcmIn = newPcmIn
+                    totalBytesRead = 0L
+                    remainingToSkip = targetBytes
+                }
+
                 while (remainingToSkip > 0 && !isStopped.get()) {
                     val skipped = activePcmIn.skip(remainingToSkip)
                     if (skipped <= 0) {
-                        val toRead = remainingToSkip.coerceAtMost(skipBuffer.size.toLong()).toInt()
-                        val bytesRead = activePcmIn.read(skipBuffer, 0, toRead)
+                        val toRead = remainingToSkip.coerceAtMost(buffer.size.toLong()).toInt()
+                        val bytesRead = activePcmIn.read(buffer, 0, toRead)
                         if (bytesRead == -1) break
                         remainingToSkip -= bytesRead
+                        totalBytesRead += bytesRead
                     } else {
                         remainingToSkip -= skipped
+                        totalBytesRead += skipped
                     }
                 }
-                totalBytesRead = targetBytes - remainingToSkip
                 if (pendingSeekMs.get() < 0) {
                     currentPositionAtomic.set((totalBytesRead / bytesPerMs).toLong())
                 }
@@ -232,7 +254,11 @@ private class WavStreamSession(override val file: File) : AudioStreamSession {
                         if (seekTargetMs >= 0) {
                             applySeek(seekTargetMs)
                         }
-                        Thread.sleep(50)
+                        synchronized(pauseLock) {
+                            if (isPaused && !isStopped.get() && pendingSeekMs.get() < 0) {
+                                pauseLock.wait()
+                            }
+                        }
                     }
                     if (!isStopped.get()) {
                         dataLine.start()

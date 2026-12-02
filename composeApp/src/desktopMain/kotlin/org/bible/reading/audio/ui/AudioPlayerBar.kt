@@ -11,12 +11,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.bible.reading.audio.model.AudioTrack
 import org.bible.reading.audio.player.AudioBiblePlayer
 import org.bible.reading.audio.player.MAX_PLAYBACK_SPEED
 import org.bible.reading.audio.player.MIN_PLAYBACK_SPEED
+import org.bible.reading.audio.player.normalizePlaybackSpeed
 import org.bible.reading.tts.ui.TtsFileUtils
 import java.util.Locale
 import kotlin.math.abs
+
+private val SAFE_FILENAME_REGEX = Regex("[^a-zA-Z0-9.-]")
+private val PRESET_SPEEDS = listOf(0.25f, 0.50f, 0.75f, 1.00f, 1.25f, 1.50f, 2.00f)
 
 @Composable
 fun AudioPlayerBar(
@@ -31,6 +38,7 @@ fun AudioPlayerBar(
 
     var showPlaylistMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
 
     Surface(
         modifier = modifier
@@ -201,12 +209,14 @@ fun AudioPlayerBar(
                         // Save audio file button (Requirement 3)
                         OutlinedButton(
                             onClick = {
-                                val safeName = track.title.replace(Regex("[^a-zA-Z0-9.-]"), "_")
+                                val safeName = track.title.replace(SAFE_FILENAME_REGEX, "_")
                                 TtsFileUtils.openSaveAudioFileDialog(defaultFilename = safeName) { destFile ->
-                                    try {
-                                        track.file.copyTo(destFile, overwrite = true)
-                                    } catch (e: Exception) {
-                                        println("Failed to save audio: ${e.message}")
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        try {
+                                            track.file.copyTo(destFile, overwrite = true)
+                                        } catch (e: Exception) {
+                                            println("Failed to save audio: ${e.message}")
+                                        }
                                     }
                                 }
                             },
@@ -227,58 +237,8 @@ fun AudioPlayerBar(
                 }
 
                 // Middle Row: Slider & Timers with smooth interactive scrubbing
-                var isDragging by remember { mutableStateOf(false) }
-                var dragFraction by remember { mutableStateOf(0f) }
-
-                LaunchedEffect(track) {
-                    isDragging = false
-                    dragFraction = 0f
-                }
-
-                val duration = if (player.durationMs > 0) player.durationMs else 1L
-                val playbackFraction = (player.currentPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-                val sliderFraction = if (isDragging) dragFraction else playbackFraction
-
-                val displayPositionMs = if (isDragging) {
-                    (dragFraction * duration).toLong().coerceIn(0L, duration)
-                } else {
-                    player.currentPositionMs
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = formatDuration(displayPositionMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(42.dp)
-                    )
-
-                    Slider(
-                        value = sliderFraction,
-                        onValueChange = { frac ->
-                            isDragging = true
-                            dragFraction = frac
-                        },
-                        onValueChangeFinished = {
-                            val targetMs = (dragFraction * duration).toLong().coerceIn(0L, duration)
-                            player.seekTo(targetMs)
-                            isDragging = false
-                        },
-                        enabled = player.durationMs > 0,
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    Text(
-                        text = if (player.durationMs > 0) formatDuration(player.durationMs) else "--:--",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(42.dp)
-                    )
-                }
+                // Isolated into its own composable so 200ms position ticks don't recompose the entire bar.
+                AudioProgressSection(player = player, track = track)
 
                 // Bottom Row: Playback Controls, Playback Speed (0.25x..2.00x in 5% steps), & Volume
                 Row(
@@ -291,9 +251,14 @@ fun AudioPlayerBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val canGoPrevious by remember(player) {
+                            derivedStateOf {
+                                player.playlist.size > 1 || player.currentPositionMs > 3000L
+                            }
+                        }
                         FilledTonalIconButton(
                             onClick = { player.previousTrack() },
-                            enabled = player.playlist.size > 1 || player.currentPositionMs > 3000L,
+                            enabled = canGoPrevious,
                             modifier = Modifier.size(36.dp)
                         ) {
                             Text("⏮", fontSize = 14.sp)
@@ -374,6 +339,65 @@ fun AudioPlayerBar(
 }
 
 @Composable
+private fun AudioProgressSection(
+    player: AudioBiblePlayer,
+    track: AudioTrack
+) {
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf(0f) }
+
+    LaunchedEffect(track) {
+        isDragging = false
+        dragFraction = 0f
+    }
+
+    val duration = if (player.durationMs > 0) player.durationMs else 1L
+    val playbackFraction = (player.currentPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    val sliderFraction = if (isDragging) dragFraction else playbackFraction
+
+    val displayPositionMs = if (isDragging) {
+        (dragFraction * duration).toLong().coerceIn(0L, duration)
+    } else {
+        player.currentPositionMs
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = formatDuration(displayPositionMs),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(42.dp)
+        )
+
+        Slider(
+            value = sliderFraction,
+            onValueChange = { frac ->
+                isDragging = true
+                dragFraction = frac
+            },
+            onValueChangeFinished = {
+                val targetMs = (dragFraction * duration).toLong().coerceIn(0L, duration)
+                player.seekTo(targetMs)
+                isDragging = false
+            },
+            enabled = player.durationMs > 0,
+            modifier = Modifier.weight(1f)
+        )
+
+        Text(
+            text = if (player.durationMs > 0) formatDuration(player.durationMs) else "--:--",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(42.dp)
+        )
+    }
+}
+
+@Composable
 private fun PlaybackSpeedControl(
     speed: Float,
     expanded: Boolean,
@@ -383,8 +407,19 @@ private fun PlaybackSpeedControl(
     onSpeedSelect: (Float) -> Unit,
     onReset: () -> Unit
 ) {
-    val isCustomSpeed = abs(speed - 1.0f) >= 0.01f
-    val speedLabel = formatSpeed(speed)
+    var isDraggingSpeed by remember { mutableStateOf(false) }
+    var dragSpeed by remember { mutableStateOf(speed) }
+
+    LaunchedEffect(speed, expanded) {
+        if (!expanded || !isDraggingSpeed) {
+            dragSpeed = speed
+            isDraggingSpeed = false
+        }
+    }
+
+    val displaySpeed = if (isDraggingSpeed) dragSpeed else speed
+    val isCustomSpeed = abs(displaySpeed - 1.0f) >= 0.01f
+    val speedLabel = formatSpeed(displaySpeed)
 
     Box {
         Row(
@@ -470,8 +505,15 @@ private fun PlaybackSpeedControl(
 
                 // 0.25x to 2.00x in 0.05x (5%) steps -> 35 intervals => 34 intermediate steps
                 Slider(
-                    value = speed,
-                    onValueChange = { onSpeedSelect(it) },
+                    value = displaySpeed,
+                    onValueChange = {
+                        isDraggingSpeed = true
+                        dragSpeed = normalizePlaybackSpeed(it)
+                    },
+                    onValueChangeFinished = {
+                        isDraggingSpeed = false
+                        onSpeedSelect(dragSpeed)
+                    },
                     valueRange = MIN_PLAYBACK_SPEED..MAX_PLAYBACK_SPEED,
                     steps = 34,
                     modifier = Modifier.fillMaxWidth()
@@ -511,12 +553,11 @@ private fun PlaybackSpeedControl(
 
                 HorizontalDivider()
 
-                val presets = listOf(0.25f, 0.50f, 0.75f, 1.00f, 1.25f, 1.50f, 2.00f)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    presets.forEach { preset ->
+                    PRESET_SPEEDS.forEach { preset ->
                         val selected = abs(speed - preset) < 0.01f
                         Surface(
                             shape = RoundedCornerShape(6.dp),

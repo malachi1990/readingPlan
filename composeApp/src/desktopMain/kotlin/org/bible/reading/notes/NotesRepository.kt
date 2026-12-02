@@ -3,7 +3,9 @@ package org.bible.reading.notes
 import androidx.compose.runtime.mutableStateListOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -34,7 +36,9 @@ class NotesRepository(private val appDir: File) {
 
     private val notesDir = File(appDir, "notes").apply { mkdirs() }
     private val persistLock = Any()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val writeDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val ioScope = CoroutineScope(SupervisorJob() + writeDispatcher)
 
     /** All notes in memory, observable via Compose state. */
     val notes = mutableStateListOf<StudyNote>()
@@ -132,61 +136,93 @@ class NotesRepository(private val appDir: File) {
 
     private fun setDefaultInMemory(noteId: String): List<StudyNote> {
         val target = notes.firstOrNull { it.id == noteId } ?: return emptyList()
-        val updatedList = notes.map { n ->
-            when {
-                n.id == noteId -> n.withDefault(true)
-                n.moduleKey == target.moduleKey -> n.withDefault(false)
-                else -> n
+        val changed = mutableListOf<StudyNote>()
+        for (i in notes.indices) {
+            val n = notes[i]
+            if (n.moduleKey != target.moduleKey) continue
+            val desiredDefault = n.id == noteId
+            if (n.isDefault != desiredDefault) {
+                val updated = n.withDefault(desiredDefault)
+                notes[i] = updated
+                changed.add(updated)
             }
         }
-        notes.clear()
-        notes.addAll(updatedList)
-        return updatedList.filter { it.moduleKey == target.moduleKey }
+        return changed
+    }
+
+    fun close() {
+        ioScope.cancel()
     }
 
     /** Deletes a note by id. */
     fun deleteNote(id: String) {
-        val note = notes.firstOrNull { it.id == id } ?: return
-        notes.removeAll { it.id == id }
-        synchronized(persistLock) {
-            noteFile(note).delete()
-        }
-        // If deleted note was the default and there are siblings, make first sibling default
-        val siblings = notesFor(note.moduleKey)
-        if (note.isDefault && siblings.isNotEmpty()) {
-            setDefault(siblings.first().id)
-        }
+        deleteNotes(listOf(id))
     }
 
     fun deleteNoteAsync(id: String) {
-        val note = notes.firstOrNull { it.id == id } ?: return
-        notes.removeAll { it.id == id }
-        val siblings = notesFor(note.moduleKey)
-        val defaultAffected = if (note.isDefault && siblings.isNotEmpty()) {
-            setDefaultInMemory(siblings.first().id)
-        } else {
-            emptyList()
-        }
+        val (deletedNotes, defaultAffected) = deleteNotesInMemory(listOf(id))
+        if (deletedNotes.isEmpty()) return
         ioScope.launch {
-            synchronized(persistLock) {
-                noteFile(note).delete()
-            }
-            defaultAffected.forEach { persist(it) }
+            persistNoteDeletions(deletedNotes, defaultAffected)
         }
+    }
+
+    /** Deletes one or more notes by id synchronously, preserving module default invariants. */
+    fun deleteNotes(ids: Collection<String>): Int {
+        val (deletedNotes, defaultAffected) = deleteNotesInMemory(ids)
+        if (deletedNotes.isEmpty()) return 0
+        persistNoteDeletions(deletedNotes, defaultAffected)
+        return deletedNotes.size
+    }
+
+    /** Deletes one or more notes by id in memory immediately and removes files on [Dispatchers.IO]. */
+    suspend fun deleteNotesAsync(ids: Collection<String>): Int {
+        val (deletedNotes, defaultAffected) = deleteNotesInMemory(ids)
+        if (deletedNotes.isEmpty()) return 0
+        withContext(Dispatchers.IO) {
+            persistNoteDeletions(deletedNotes, defaultAffected)
+        }
+        return deletedNotes.size
+    }
+
+    private fun deleteNotesInMemory(ids: Collection<String>): Pair<List<StudyNote>, List<StudyNote>> {
+        val idSet = ids.toSet()
+        if (idSet.isEmpty()) return emptyList<StudyNote>() to emptyList()
+
+        val deletedNotes = notes.filter { it.id in idSet }
+        if (deletedNotes.isEmpty()) return emptyList<StudyNote>() to emptyList()
+
+        notes.removeAll { it.id in idSet }
+
+        val modulesNeedingDefault = deletedNotes
+            .filter { it.isDefault }
+            .map { it.moduleKey }
+            .distinct()
+
+        val defaultAffected = mutableListOf<StudyNote>()
+        for (moduleKey in modulesNeedingDefault) {
+            val siblings = notesFor(moduleKey)
+            if (siblings.isNotEmpty() && siblings.none { it.isDefault }) {
+                defaultAffected.addAll(setDefaultInMemory(siblings.first().id))
+            }
+        }
+        return deletedNotes to defaultAffected
+    }
+
+    private fun persistNoteDeletions(deletedNotes: List<StudyNote>, defaultAffected: List<StudyNote>) {
+        synchronized(persistLock) {
+            deletedNotes.forEach { noteFile(it).delete() }
+        }
+        defaultAffected.forEach { persist(it) }
     }
 
     /** Exports a note to a file. Returns the written [File]. */
     fun exportNote(note: StudyNote, directory: String, format: NoteExportFormat): File {
         val dir = resolveDir(directory)
         val ext = format.extension
-        val safeName = note.title.replace(SAFE_EXPORT_NAME_REGEX, "_").trim()
+        val safeName = safeExportBaseName(note)
         val file = File(dir, "$safeName.$ext")
-        file.writeText(
-            when (format) {
-                NoteExportFormat.MARKDOWN -> note.toMarkdown()
-                NoteExportFormat.PLAIN_TEXT -> note.toPlainText()
-            }
-        )
+        file.writeText(formatSingleNote(note, format))
         return file
     }
 
@@ -194,6 +230,153 @@ class NotesRepository(private val appDir: File) {
         withContext(Dispatchers.IO) {
             exportNote(note, directory, format)
         }
+
+    /**
+     * Exports multiple notes as separate files in [directory], automatically deduplicating
+     * filenames so notes sharing the same title do not overwrite one another.
+     */
+    fun exportNotesSeparately(
+        notesToExport: List<StudyNote>,
+        directory: String,
+        format: NoteExportFormat,
+        moduleDisplayNameResolver: (String) -> String = { it }
+    ): List<File> {
+        if (notesToExport.isEmpty()) return emptyList()
+        val dir = resolveDir(directory)
+        val ext = format.extension
+        val usedFileNames = mutableSetOf<String>()
+        return notesToExport.map { note ->
+            val baseName = safeExportBaseName(note)
+            var candidate = "$baseName.$ext"
+            var counter = 2
+            while (!usedFileNames.add(candidate.lowercase())) {
+                candidate = "${baseName}_$counter.$ext"
+                counter++
+            }
+            val file = File(dir, candidate)
+            val resolvedBook = moduleDisplayNameResolver(note.moduleKey)
+            file.writeText(formatSingleNote(note, format, resolvedBook))
+            file
+        }
+    }
+
+    suspend fun exportNotesSeparatelyAsync(
+        notesToExport: List<StudyNote>,
+        directory: String,
+        format: NoteExportFormat,
+        moduleDisplayNameResolver: (String) -> String = { it }
+    ): List<File> = withContext(Dispatchers.IO) {
+        exportNotesSeparately(notesToExport, directory, format, moduleDisplayNameResolver)
+    }
+
+    /**
+     * Exports one or more notes into a single combined file in [directory].
+     */
+    fun exportNotesCombined(
+        notesToExport: List<StudyNote>,
+        directory: String,
+        fileName: String,
+        format: NoteExportFormat,
+        moduleDisplayNameResolver: (String) -> String = { it }
+    ): File {
+        require(notesToExport.isNotEmpty()) { "No notes selected for export." }
+        val dir = resolveDir(directory)
+        val ext = format.extension
+        val rawBase = fileName.trim()
+            .removeSuffix(".$ext")
+            .removeSuffix(".md")
+            .removeSuffix(".txt")
+            .replace(SAFE_EXPORT_NAME_REGEX, "_")
+            .trim()
+            .ifBlank { "study_notes" }
+        val file = File(dir, "$rawBase.$ext")
+        val content = when (format) {
+            NoteExportFormat.MARKDOWN -> buildString {
+                appendLine("# Exported Study Notes")
+                appendLine()
+                appendLine("> Exported: ${LocalDateTime.now().toString().take(16).replace('T', ' ')}")
+                appendLine("> Notes: ${notesToExport.size}")
+                appendLine()
+                notesToExport.forEachIndexed { idx, note ->
+                    if (idx > 0) {
+                        appendLine()
+                        appendLine("---")
+                        appendLine()
+                    }
+                    val bookLabel = moduleDisplayNameResolver(note.moduleKey)
+                    appendLine("## ${note.title.ifBlank { "Untitled Note" }}")
+                    appendLine()
+                    appendLine("> Book / Module: $bookLabel")
+                    appendLine("> Created: ${note.createdAt}")
+                    appendLine("> Updated: ${note.updatedAt}")
+                    appendLine()
+                    appendLine(note.body)
+                }
+            }
+            NoteExportFormat.PLAIN_TEXT -> buildString {
+                appendLine("=".repeat(60))
+                appendLine("Exported Study Notes (${notesToExport.size})")
+                appendLine("Exported: ${LocalDateTime.now().toString().take(16).replace('T', ' ')}")
+                appendLine("=".repeat(60))
+                notesToExport.forEachIndexed { idx, note ->
+                    if (idx > 0) appendLine()
+                    val bookLabel = moduleDisplayNameResolver(note.moduleKey)
+                    append(formatSingleNote(note, NoteExportFormat.PLAIN_TEXT, bookLabel))
+                }
+            }
+        }
+        file.writeText(content)
+        return file
+    }
+
+    suspend fun exportNotesCombinedAsync(
+        notesToExport: List<StudyNote>,
+        directory: String,
+        fileName: String,
+        format: NoteExportFormat,
+        moduleDisplayNameResolver: (String) -> String = { it }
+    ): File = withContext(Dispatchers.IO) {
+        exportNotesCombined(notesToExport, directory, fileName, format, moduleDisplayNameResolver)
+    }
+
+    private fun safeExportBaseName(note: StudyNote): String =
+        note.title.replace(SAFE_EXPORT_NAME_REGEX, "_").trim()
+            .ifBlank { "note_${note.id.take(8)}" }
+
+    private fun formatSingleNote(
+        note: StudyNote,
+        format: NoteExportFormat,
+        moduleDisplayLabel: String? = null
+    ): String {
+        val label = moduleDisplayLabel?.takeIf { it.isNotBlank() } ?: note.moduleKey
+        return when (format) {
+            NoteExportFormat.MARKDOWN -> if (label == note.moduleKey) {
+                note.toMarkdown()
+            } else {
+                buildString {
+                    appendLine("# ${note.title}")
+                    appendLine()
+                    appendLine("> Module: $label")
+                    appendLine("> Created: ${note.createdAt}")
+                    appendLine()
+                    appendLine(note.body)
+                }
+            }
+            NoteExportFormat.PLAIN_TEXT -> if (label == note.moduleKey) {
+                note.toPlainText()
+            } else {
+                buildString {
+                    appendLine("=".repeat(60))
+                    appendLine("Title: ${note.title}")
+                    appendLine("Module: $label")
+                    appendLine("Created: ${note.createdAt}")
+                    appendLine("=".repeat(60))
+                    appendLine()
+                    appendLine(note.body)
+                }
+            }
+        }
+    }
 
     // ── Persistence helpers ───────────────────────────────────────────────────
 

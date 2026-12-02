@@ -8,6 +8,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.bible.reading.importer.BookImportRegistry
@@ -27,7 +29,8 @@ sealed class ImportItemStatus {
 data class ImportQueueItem(
     val id: Long,
     val file: File,
-    val status: ImportItemStatus = ImportItemStatus.Pending
+    val status: ImportItemStatus = ImportItemStatus.Pending,
+    val canonicalPath: String = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
 )
 
 /**
@@ -57,16 +60,21 @@ class BookImportService(
      */
     fun enqueueFiles(files: List<File>): List<ImportQueueItem> {
         if (files.isEmpty()) return emptyList()
+        // Resolve canonical paths once per incoming file outside queueLock
+        val resolvedIncoming = files.map { file ->
+            file to runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+        }
         val added = mutableListOf<ImportQueueItem>()
         synchronized(queueLock) {
-            for (file in files) {
-                val targetPath = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
-                val alreadyActive = queueItems.any { item ->
-                    (item.status is ImportItemStatus.Pending || item.status is ImportItemStatus.InProgress) &&
-                        runCatching { item.file.canonicalPath }.getOrElse { item.file.absolutePath } == targetPath
+            val activePaths = HashSet<String>(queueItems.size)
+            for (item in queueItems) {
+                if (item.status is ImportItemStatus.Pending || item.status is ImportItemStatus.InProgress) {
+                    activePaths.add(item.canonicalPath)
                 }
-                if (!alreadyActive) {
-                    val item = ImportQueueItem(id = nextItemId++, file = file)
+            }
+            for ((file, targetPath) in resolvedIncoming) {
+                if (activePaths.add(targetPath)) {
+                    val item = ImportQueueItem(id = nextItemId++, file = file, canonicalPath = targetPath)
                     queueItems.add(item)
                     added.add(item)
                 }
@@ -172,7 +180,7 @@ class BookImportService(
                 synchronized(queueLock) {
                     isProcessing = false
                     workerJob = null
-                    if (queueItems.any { it.status is ImportItemStatus.Pending }) {
+                    if (scope.isActive && queueItems.any { it.status is ImportItemStatus.Pending }) {
                         ensureWorkerLocked()
                     }
                 }
@@ -216,9 +224,7 @@ class BookImportService(
             )
 
             onProgress?.invoke("Refreshing installed modules...", 0.90f)
-            withContext(Dispatchers.Main) {
-                manager.refreshInstalledBooks()
-            }
+            manager.refreshInstalledBooksAsync()
 
             // Look up the newly installed book
             val initials = compilation.initials
@@ -267,5 +273,14 @@ class BookImportService(
             results.add(result)
         }
         return results
+    }
+
+    fun close() {
+        synchronized(queueLock) {
+            workerJob?.cancel()
+            workerJob = null
+            isProcessing = false
+        }
+        scope.cancel()
     }
 }

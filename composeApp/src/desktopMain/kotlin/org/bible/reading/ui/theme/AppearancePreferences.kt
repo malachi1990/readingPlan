@@ -99,6 +99,8 @@ data class CustomThemeColors(
     }
 
     companion object {
+        private val HEX_CHARS = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F')
+
         fun packRgb(r: Int, g: Int, b: Int): Int {
             val cr = r.coerceIn(0, 255)
             val cg = g.coerceIn(0, 255)
@@ -110,7 +112,18 @@ data class CustomThemeColors(
         fun green(argb: Int): Int = (argb shr 8) and 0xFF
         fun blue(argb: Int): Int = argb and 0xFF
 
-        fun toHex(argb: Int): String = String.format("#%06X", argb and 0x00FFFFFF)
+        fun toHex(argb: Int): String {
+            val rgb = argb and 0x00FFFFFF
+            val chars = CharArray(7)
+            chars[0] = '#'
+            chars[1] = HEX_CHARS[(rgb ushr 20) and 0xF]
+            chars[2] = HEX_CHARS[(rgb ushr 16) and 0xF]
+            chars[3] = HEX_CHARS[(rgb ushr 12) and 0xF]
+            chars[4] = HEX_CHARS[(rgb ushr 8) and 0xF]
+            chars[5] = HEX_CHARS[(rgb ushr 4) and 0xF]
+            chars[6] = HEX_CHARS[rgb and 0xF]
+            return String(chars)
+        }
 
         fun parseHexOrNull(raw: String?): Int? {
             val cleaned = raw?.trim()?.removePrefix("#")?.uppercase().orEmpty()
@@ -171,6 +184,7 @@ data class AppearancePreferences(
 class AppearancePreferencesManager(private val appDir: File) {
 
     private val prefsFile = File(appDir, "appearance_preferences.properties")
+    private val ioLock = Any()
 
     fun loadPreferences(): AppearancePreferences {
         if (!prefsFile.exists() || !prefsFile.isFile) {
@@ -212,34 +226,40 @@ class AppearancePreferencesManager(private val appDir: File) {
             }
         }
 
-        try {
-            if (!appDir.exists()) {
-                appDir.mkdirs()
-            }
-            val targetPath = prefsFile.toPath()
-            if (Files.isSymbolicLink(targetPath)) {
-                return
-            }
-            val tempFile = File(appDir, "appearance_preferences.properties.tmp")
-            FileOutputStream(tempFile).use { out ->
-                props.store(out, "Bible Reading Plan Appearance Settings")
-            }
+        synchronized(ioLock) {
+            var tempFile: File? = null
             try {
-                Files.move(
-                    tempFile.toPath(),
-                    targetPath,
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            } catch (_: Exception) {
-                Files.move(
-                    tempFile.toPath(),
-                    targetPath,
-                    StandardCopyOption.REPLACE_EXISTING
-                )
+                if (!appDir.exists()) {
+                    appDir.mkdirs()
+                }
+                val targetPath = prefsFile.toPath()
+                if (Files.isSymbolicLink(targetPath)) {
+                    return
+                }
+                val tmp = File(appDir, "appearance_preferences.properties.tmp")
+                tempFile = tmp
+                FileOutputStream(tmp).use { out ->
+                    props.store(out, "Bible Reading Plan Appearance Settings")
+                }
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        targetPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: Exception) {
+                    Files.move(
+                        tmp.toPath(),
+                        targetPath,
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+            } catch (e: Exception) {
+                println("Failed to save appearance_preferences.properties: ${e.message}")
+            } finally {
+                tempFile?.let { if (it.exists()) it.delete() }
             }
-        } catch (e: Exception) {
-            println("Failed to save appearance_preferences.properties: ${e.message}")
         }
     }
 }

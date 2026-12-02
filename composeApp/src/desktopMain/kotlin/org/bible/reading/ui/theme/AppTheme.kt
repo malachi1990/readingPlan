@@ -32,7 +32,6 @@ import readingplan.composeapp.generated.resources.ubuntu_sans_regular
 import readingplan.composeapp.generated.resources.ubuntu_sans_semibold
 import readingplan.composeapp.generated.resources.ubuntu_sans_semibold_italic
 import java.awt.GraphicsEnvironment
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 
@@ -187,7 +186,23 @@ object FontCatalog {
     const val SYSTEM_DEFAULT_NAME = "System Default"
     const val SYSTEM_FONT_PREFIX = "system:"
 
-    private val systemFontFamilyCache = ConcurrentHashMap<String, FontFamily>()
+    private const val MAX_SYSTEM_FONT_FAMILY_CACHE = 32
+    private const val MAX_PREVIEW_FONT_FAMILY_CACHE = 48
+
+    private val systemFontFamilyCache = object : LinkedHashMap<String, FontFamily>(MAX_SYSTEM_FONT_FAMILY_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FontFamily>): Boolean {
+            return size > MAX_SYSTEM_FONT_FAMILY_CACHE
+        }
+    }
+
+    private val previewFontFamilyCache = object : LinkedHashMap<String, FontFamily>(MAX_PREVIEW_FONT_FAMILY_CACHE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FontFamily>): Boolean {
+            return size > MAX_PREVIEW_FONT_FAMILY_CACHE
+        }
+    }
+
+    @Volatile
+    private var cachedSystemFontFamilies: List<String>? = null
 
     fun systemFontId(familyName: String): String = "$SYSTEM_FONT_PREFIX${familyName.trim()}"
 
@@ -216,7 +231,11 @@ object FontCatalog {
         }
     }
 
-    fun getInstalledSystemFontFamilies(): List<String> {
+    fun getInstalledSystemFontFamilies(forceRefresh: Boolean = false): List<String> {
+        if (!forceRefresh) {
+            cachedSystemFontFamilies?.let { return it }
+        }
+
         val skiaFamilies = try {
             val mgr = FontMgr.default
             val count = mgr.familiesCount
@@ -240,7 +259,9 @@ object FontCatalog {
             }
         }
 
-        return families.sortedWith(String.CASE_INSENSITIVE_ORDER)
+        val sorted = families.sortedWith(String.CASE_INSENSITIVE_ORDER)
+        cachedSystemFontFamilies = sorted
+        return sorted
     }
 
     fun isSystemFontAvailable(familyName: String): Boolean {
@@ -260,21 +281,36 @@ object FontCatalog {
 
     @OptIn(ExperimentalTextApi::class)
     fun buildSystemFontFamily(familyName: String): FontFamily {
-        return systemFontFamilyCache.computeIfAbsent(familyName) { name ->
-            FontFamily(
+        synchronized(systemFontFamilyCache) {
+            systemFontFamilyCache[familyName]?.let { return it }
+            val created = FontFamily(
                 listOf(
-                    SystemFont(name, FontWeight.Light, FontStyle.Normal),
-                    SystemFont(name, FontWeight.Light, FontStyle.Italic),
-                    SystemFont(name, FontWeight.Normal, FontStyle.Normal),
-                    SystemFont(name, FontWeight.Normal, FontStyle.Italic),
-                    SystemFont(name, FontWeight.Medium, FontStyle.Normal),
-                    SystemFont(name, FontWeight.Medium, FontStyle.Italic),
-                    SystemFont(name, FontWeight.SemiBold, FontStyle.Normal),
-                    SystemFont(name, FontWeight.SemiBold, FontStyle.Italic),
-                    SystemFont(name, FontWeight.Bold, FontStyle.Normal),
-                    SystemFont(name, FontWeight.Bold, FontStyle.Italic)
+                    SystemFont(familyName, FontWeight.Light, FontStyle.Normal),
+                    SystemFont(familyName, FontWeight.Light, FontStyle.Italic),
+                    SystemFont(familyName, FontWeight.Normal, FontStyle.Normal),
+                    SystemFont(familyName, FontWeight.Normal, FontStyle.Italic),
+                    SystemFont(familyName, FontWeight.Medium, FontStyle.Normal),
+                    SystemFont(familyName, FontWeight.Medium, FontStyle.Italic),
+                    SystemFont(familyName, FontWeight.SemiBold, FontStyle.Normal),
+                    SystemFont(familyName, FontWeight.SemiBold, FontStyle.Italic),
+                    SystemFont(familyName, FontWeight.Bold, FontStyle.Normal),
+                    SystemFont(familyName, FontWeight.Bold, FontStyle.Italic)
                 )
             )
+            systemFontFamilyCache[familyName] = created
+            return created
+        }
+    }
+
+    @OptIn(ExperimentalTextApi::class)
+    fun buildSystemFontPreviewFamily(familyName: String): FontFamily {
+        synchronized(previewFontFamilyCache) {
+            previewFontFamilyCache[familyName]?.let { return it }
+            val created = FontFamily(
+                listOf(SystemFont(familyName, FontWeight.Normal, FontStyle.Normal))
+            )
+            previewFontFamilyCache[familyName] = created
+            return created
         }
     }
 }
@@ -311,21 +347,21 @@ fun rememberUbuntuSansFontFamily(): FontFamily {
 
 @Composable
 fun rememberSelectedFontFamily(fontSelection: String): FontFamily {
-    val ubuntuSansFamily = rememberUbuntuSansFontFamily()
-    return remember(fontSelection, ubuntuSansFamily) {
+    val resolvedSystemOrDefault = remember(fontSelection) {
         when (val normalized = FontCatalog.normalizeSelection(fontSelection)) {
-            FontCatalog.EMBEDDED_UBUNTU_ID -> ubuntuSansFamily
+            FontCatalog.EMBEDDED_UBUNTU_ID -> null
             FontCatalog.SYSTEM_DEFAULT_ID -> FontFamily.Default
             else -> {
                 val systemName = FontCatalog.parseSystemFontName(normalized)
                 if (systemName != null && FontCatalog.isSystemFontAvailable(systemName)) {
                     FontCatalog.buildSystemFontFamily(systemName)
                 } else {
-                    ubuntuSansFamily
+                    null
                 }
             }
         }
     }
+    return resolvedSystemOrDefault ?: rememberUbuntuSansFontFamily()
 }
 
 fun typographyWithFontFamily(fontFamily: FontFamily): Typography {
@@ -356,7 +392,9 @@ fun BibleReadingPlanTheme(
     customColors: CustomThemeColors = CustomThemeColors(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = colorSchemeForTheme(themeMode, customColors)
+    val colorScheme = remember(themeMode, customColors) {
+        colorSchemeForTheme(themeMode, customColors)
+    }
     val fontFamily = rememberSelectedFontFamily(fontSelection)
     val typography = remember(fontFamily) { typographyWithFontFamily(fontFamily) }
 

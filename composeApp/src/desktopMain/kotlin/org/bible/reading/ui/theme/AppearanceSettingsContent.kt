@@ -247,7 +247,7 @@ fun AppearanceSettingsContent(
                                         val fontId = FontCatalog.systemFontId(familyName)
                                         val isSelected = preferences.fontSelection == fontId
                                         val itemFamily = remember(familyName) {
-                                            FontCatalog.buildSystemFontFamily(familyName)
+                                            FontCatalog.buildSystemFontPreviewFamily(familyName)
                                         }
                                         Row(
                                             modifier = Modifier
@@ -645,7 +645,10 @@ private fun ThemeOptionCard(
     onSelect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val previewScheme = remember(mode, customColors) { colorSchemeForTheme(mode, customColors) }
+    val customKey = if (mode == AppThemeMode.CUSTOM) customColors else null
+    val previewScheme = remember(mode, customKey) {
+        colorSchemeForTheme(mode, customKey ?: CustomThemeColors())
+    }
     val border = if (isSelected) {
         BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
     } else {

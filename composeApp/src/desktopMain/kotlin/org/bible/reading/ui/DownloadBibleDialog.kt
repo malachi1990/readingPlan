@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
 import org.bible.reading.jsword.SwordManager
 import org.crosswire.jsword.book.Book
 import org.crosswire.jsword.book.BookCategory
@@ -38,11 +39,11 @@ enum class LocationFilter(val displayName: String) {
 
 internal fun filterBooksByQuery(books: List<Book>, query: String): List<Book> {
     if (query.isBlank()) return books
-    val q = query.trim().lowercase()
+    val q = query.trim()
     return books.filter { b ->
-        b.name.lowercase().contains(q) ||
-            b.initials.lowercase().contains(q) ||
-            (b.language?.name?.lowercase()?.contains(q) == true)
+        b.name.contains(q, ignoreCase = true) ||
+            b.initials.contains(q, ignoreCase = true) ||
+            (b.language?.name?.contains(q, ignoreCase = true) == true)
     }
 }
 
@@ -194,6 +195,7 @@ fun DownloadBibleDialog(
                             ) {
                                 BrowseAndDownloadContent(
                                     manager = manager,
+                                    coroutineScope = coroutineScope,
                                     searchQuery = searchQuery,
                                     onSearchQueryChange = { searchQuery = it },
                                     categoryFilter = categoryFilter,
@@ -207,6 +209,7 @@ fun DownloadBibleDialog(
                             // TAB 1: Installed Books
                             InstalledBooksContent(
                                 manager = manager,
+                                coroutineScope = coroutineScope,
                                 searchQuery = installedSearchQuery,
                                 onSearchQueryChange = { installedSearchQuery = it }
                             )
@@ -230,6 +233,7 @@ fun DownloadBibleDialog(
 @Composable
 private fun BrowseAndDownloadContent(
     manager: SwordManager,
+    coroutineScope: CoroutineScope,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     categoryFilter: DownloadCategoryFilter,
@@ -237,7 +241,6 @@ private fun BrowseAndDownloadContent(
     installerMenuExpanded: Boolean,
     onInstallerMenuExpandedChange: (Boolean) -> Unit
 ) {
-    val coroutineScope = rememberCoroutineScope()
 
     // Controls Row: Repository Selection + Refresh Button
     Row(
@@ -335,13 +338,24 @@ private fun BrowseAndDownloadContent(
     }
 
     // Filter books
-    val filteredBooks = remember(manager.availableBooksForInstaller.toList(), searchQuery, categoryFilter) {
-        var list: List<Book> = manager.availableBooksForInstaller
-        if (categoryFilter.category != null) {
-            list = list.filter { it.bookCategory == categoryFilter.category }
+    val filteredBooks by remember(manager, searchQuery, categoryFilter) {
+        derivedStateOf {
+            var list: List<Book> = manager.availableBooksForInstaller
+            if (categoryFilter.category != null) {
+                list = list.filter { it.bookCategory == categoryFilter.category }
+            }
+            filterBooksByQuery(list, searchQuery)
         }
-        list = filterBooksByQuery(list, searchQuery)
-        list
+    }
+    val installedInitialsLower by remember(manager) {
+        derivedStateOf {
+            manager.installedBooks.mapTo(HashSet(manager.installedBooks.size * 2)) { it.initials.lowercase() }
+        }
+    }
+    val downloadingInitialsSet by remember(manager) {
+        derivedStateOf {
+            manager.downloadingBookInitials.toHashSet()
+        }
     }
 
     // Books List Area
@@ -399,8 +413,8 @@ private fun BrowseAndDownloadContent(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(filteredBooks, key = { it.initials }) { book ->
-                val isInstalled = manager.isBookInstalled(book.initials)
-                val isDownloading = manager.downloadingBookInitials.contains(book.initials)
+                val isInstalled = book.initials.lowercase() in installedInitialsLower
+                val isDownloading = book.initials in downloadingInitialsSet
 
                 ElevatedCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -493,26 +507,32 @@ private fun BrowseAndDownloadContent(
 @Composable
 private fun InstalledBooksContent(
     manager: SwordManager,
+    coroutineScope: CoroutineScope,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit
 ) {
-    val coroutineScope = rememberCoroutineScope()
     var locationFilter by remember { mutableStateOf(LocationFilter.ALL) }
 
-    val appBooks = remember(manager.installedBooks.toList()) {
-        manager.installedBooks.filter { manager.isAppDirectoryBook(it) }
+    val appBooks by remember(manager) {
+        derivedStateOf {
+            manager.installedBooks.filter { manager.isAppDirectoryBook(it) }
+        }
     }
-    val systemBooks = remember(manager.installedBooks.toList()) {
-        manager.installedBooks.filter { !manager.isAppDirectoryBook(it) }
+    val systemBooks by remember(manager) {
+        derivedStateOf {
+            manager.installedBooks.filter { !manager.isAppDirectoryBook(it) }
+        }
     }
 
-    val locationBooks = when (locationFilter) {
-        LocationFilter.ALL -> manager.installedBooks
-        LocationFilter.APP_DIR -> appBooks
-        LocationFilter.SYSTEM -> systemBooks
-    }
-    val displayedBooks = remember(locationBooks.toList(), searchQuery) {
-        filterBooksByQuery(locationBooks, searchQuery)
+    val displayedBooks by remember(manager, locationFilter, searchQuery) {
+        derivedStateOf {
+            val locationBooks = when (locationFilter) {
+                LocationFilter.ALL -> manager.installedBooks
+                LocationFilter.APP_DIR -> appBooks
+                LocationFilter.SYSTEM -> systemBooks
+            }
+            filterBooksByQuery(locationBooks, searchQuery)
+        }
     }
 
     Column(

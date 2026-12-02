@@ -5,10 +5,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import javazoom.jl.decoder.Bitstream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,16 +26,22 @@ import java.io.FileInputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.UUID
 import javax.sound.sampled.AudioSystem
 
 class TtsService(
     val appDir: File,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
+    scope: CoroutineScope? = null,
     val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES
 ) {
+    private val ownsScope: Boolean = scope == null
+    private val scope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     companion object {
         const val DEFAULT_MAX_CACHE_BYTES = 300L * 1024L * 1024L
         private const val STALE_TEMP_AGE_MS = 60L * 60L * 1000L
+        private val CACHED_AUDIO_EXTENSIONS = setOf("mp3", "wav", "ogg", "flac")
     }
 
     private val preferencesManager = TtsPreferencesManager(appDir)
@@ -66,6 +76,7 @@ class TtsService(
         private set
 
     private var activeJob: Job? = null
+    private val activeQueueJobs = Collections.synchronizedSet(mutableSetOf<Job>())
     private val queueMutex = Mutex()
 
     fun updatePreferences(newPrefs: TtsPreferences) {
@@ -74,9 +85,15 @@ class TtsService(
     }
 
     fun setEngine(engine: TtsEngineType) {
+        val previousEngine = preferences.selectedEngine
         val voices = TtsVoiceCatalog.getVoicesForEngine(engine)
         val newVoice = voices.firstOrNull()?.id ?: preferences.selectedVoiceId
         updatePreferences(preferences.copy(selectedEngine = engine, selectedVoiceId = newVoice))
+        if (previousEngine == TtsEngineType.KOKORO && engine != TtsEngineType.KOKORO && kokoroManager.isWorkerRunning) {
+            scope.launch {
+                kokoroManager.shutdownWorker()
+            }
+        }
     }
 
     fun setVoice(voiceId: String) {
@@ -171,6 +188,8 @@ class TtsService(
                 statusMessage = "Voice ${voice.name} is ready!"
                 downloadProgress = 1f
                 onComplete?.invoke(true)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 statusMessage = "Error: ${e.message}"
                 onComplete?.invoke(false)
@@ -206,8 +225,9 @@ class TtsService(
             }
         }
 
-        val tempWavFile = File(cacheDir, "$cacheKey.tmp.wav")
-        val tempMp3File = File(cacheDir, "$cacheKey.tmp.mp3")
+        val uniqueId = UUID.randomUUID().toString().take(8)
+        val tempWavFile = File(cacheDir, "$cacheKey.$uniqueId.tmp.wav")
+        val tempMp3File = File(cacheDir, "$cacheKey.$uniqueId.tmp.mp3")
 
         try {
             val result = when (voice.engineType) {
@@ -244,11 +264,15 @@ class TtsService(
             }
 
             if (result.isSuccess && tempWavFile.exists()) {
-                val encodeResult = TtsMp3Encoder.encodeWavToMp3(
-                    sourceWav = tempWavFile,
-                    targetMp3 = tempMp3File,
-                    bitrateKbps = TtsMp3Encoder.DEFAULT_BITRATE_KBPS
-                )
+                val encodeResult = withContext(Dispatchers.Default) {
+                    runInterruptible {
+                        TtsMp3Encoder.encodeWavToMp3(
+                            sourceWav = tempWavFile,
+                            targetMp3 = tempMp3File,
+                            bitrateKbps = TtsMp3Encoder.DEFAULT_BITRATE_KBPS
+                        )
+                    }
+                }
                 if (encodeResult.isSuccess && tempMp3File.exists()) {
                     synchronized(cacheLock) {
                         try {
@@ -280,7 +304,7 @@ class TtsService(
     }
 
     /**
-     * Enforces bounded LRU eviction on [cacheDir] so total cached `.mp3` audio never grows
+     * Enforces bounded LRU eviction on [cacheDir] so total cached audio never grows
      * beyond [maxCacheBytes]. Protected by [cacheLock].
      */
     fun enforceCacheLimit(excludeFile: File? = null) {
@@ -293,7 +317,7 @@ class TtsService(
         val now = System.currentTimeMillis()
         val files = cacheDir.listFiles() ?: return
 
-        val mp3Files = mutableListOf<File>()
+        val audioFiles = mutableListOf<File>()
         var totalBytes = 0L
 
         for (file in files) {
@@ -305,8 +329,8 @@ class TtsService(
                 }
                 continue
             }
-            if (file.extension.equals("mp3", ignoreCase = true)) {
-                mp3Files.add(file)
+            if (file.extension.lowercase() in CACHED_AUDIO_EXTENSIONS) {
+                audioFiles.add(file)
                 totalBytes += file.length()
             }
         }
@@ -315,7 +339,7 @@ class TtsService(
 
         val excludePath = excludeFile?.absolutePath
         // Evict oldest-accessed entries first (LRU via lastModified timestamp), skipping the newly written file
-        val candidates = mp3Files
+        val candidates = audioFiles
             .filter { it.absolutePath != excludePath }
             .sortedBy { it.lastModified() }
 
@@ -385,18 +409,18 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatPassageForSpeech(
-            passage.bookName,
-            passage.chapterNumber,
-            passage.fullText
-        )
-
-        if (speechText.isBlank()) {
+        if (passage.fullText.isBlank()) {
             statusMessage = "No text content available to read for this chapter."
             return
         }
 
-        startReadingTrack(trackTitle, book.name, speechText, player)
+        startReadingTrack(
+            title = trackTitle,
+            subtitle = book.name,
+            textProvider = { TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText) },
+            emptyMessage = "No text content available to read for this chapter.",
+            player = player
+        )
     }
 
     /**
@@ -414,45 +438,31 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatPassageForSpeech(
-            passage.bookName,
-            passage.chapterNumber,
-            passage.fullText
-        )
-        if (speechText.isBlank()) {
+        if (passage.fullText.isBlank()) {
             statusMessage = "No text content available to read."
             return
         }
 
         if (!player.isPlaying && !player.isPaused && player.currentTrack == null) {
-            startReadingTrack(trackTitle, book.name, speechText, player)
+            startReadingTrack(
+                title = trackTitle,
+                subtitle = book.name,
+                textProvider = { TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText) },
+                emptyMessage = "No text content available to read.",
+                player = player
+            )
             return
         }
 
-        scope.launch {
-            statusMessage = "Queuing \"$trackTitle\"..."
-            try {
-                val res = synthesizeAudio(speechText, trackTitle)
-                if (res.isSuccess) {
-                    val file = res.getOrThrow()
-                    val durationMs = computeDurationMs(file)
-                    val track = AudioTrack(
-                        file = file,
-                        title = trackTitle,
-                        subtitle = book.name,
-                        durationMs = durationMs
-                    )
-                    queueMutex.withLock {
-                        player.enqueueTrack(track)
-                    }
-                    statusMessage = "Queued \"$trackTitle\" (${player.playlist.size} in queue)"
-                } else {
-                    statusMessage = "Failed to queue \"$trackTitle\": ${res.exceptionOrNull()?.message}"
-                }
-            } catch (e: Exception) {
-                statusMessage = "Error queuing \"$trackTitle\": ${e.message}"
-            }
-        }
+        launchQueuedTrack(
+            trackTitle = trackTitle,
+            subtitle = book.name,
+            queuingLabel = "\"$trackTitle\"",
+            queuedMessage = { count -> "Queued \"$trackTitle\" ($count in queue)" },
+            emptyMessage = "No text content available to read.",
+            textProvider = { TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText) },
+            player = player
+        )
     }
 
     /**
@@ -471,10 +481,15 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatVerseForSpeech(reference, verseText)
-        if (speechText.isBlank()) return
+        if (verseText.isBlank() && reference.isBlank()) return
 
-        startReadingTrack(trackTitle, "Verse $reference", speechText, player)
+        startReadingTrack(
+            title = trackTitle,
+            subtitle = "Verse $reference",
+            textProvider = { TtsTextCleaner.formatVerseForSpeech(reference, verseText) },
+            emptyMessage = null,
+            player = player
+        )
     }
 
     /**
@@ -492,38 +507,27 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatVerseForSpeech(reference, verseText)
-        if (speechText.isBlank()) return
+        if (verseText.isBlank() && reference.isBlank()) return
 
         if (!player.isPlaying && !player.isPaused && player.currentTrack == null) {
-            startReadingTrack(trackTitle, "Verse $reference", speechText, player)
+            startReadingTrack(
+                title = trackTitle,
+                subtitle = "Verse $reference",
+                textProvider = { TtsTextCleaner.formatVerseForSpeech(reference, verseText) },
+                emptyMessage = null,
+                player = player
+            )
             return
         }
 
-        scope.launch {
-            statusMessage = "Queuing \"$trackTitle\"..."
-            try {
-                val res = synthesizeAudio(speechText, trackTitle)
-                if (res.isSuccess) {
-                    val file = res.getOrThrow()
-                    val durationMs = computeDurationMs(file)
-                    val track = AudioTrack(
-                        file = file,
-                        title = trackTitle,
-                        subtitle = "Verse $reference",
-                        durationMs = durationMs
-                    )
-                    queueMutex.withLock {
-                        player.enqueueTrack(track)
-                    }
-                    statusMessage = "Queued \"$trackTitle\" (${player.playlist.size} in queue)"
-                } else {
-                    statusMessage = "Failed to queue \"$trackTitle\": ${res.exceptionOrNull()?.message}"
-                }
-            } catch (e: Exception) {
-                statusMessage = "Error queuing \"$trackTitle\": ${e.message}"
-            }
-        }
+        launchQueuedTrack(
+            trackTitle = trackTitle,
+            subtitle = "Verse $reference",
+            queuingLabel = "\"$trackTitle\"",
+            queuedMessage = { count -> "Queued \"$trackTitle\" ($count in queue)" },
+            textProvider = { TtsTextCleaner.formatVerseForSpeech(reference, verseText) },
+            player = player
+        )
     }
 
     /**
@@ -542,13 +546,18 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatSectionForSpeech(title, subtitle, content)
-        if (speechText.isBlank()) {
+        if (content.isBlank() && title.isBlank()) {
             statusMessage = "No content available to read."
             return
         }
 
-        startReadingTrack(trackTitle, subtitle, speechText, player)
+        startReadingTrack(
+            title = trackTitle,
+            subtitle = subtitle,
+            textProvider = { TtsTextCleaner.formatSectionForSpeech(title, subtitle, content) },
+            emptyMessage = "No content available to read.",
+            player = player
+        )
     }
 
     /**
@@ -568,41 +577,31 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatSectionForSpeech(title, subtitle, content)
-        if (speechText.isBlank()) {
+        if (content.isBlank() && title.isBlank()) {
             statusMessage = "No content available to read for \"$title\"."
             return
         }
 
         if (!player.isPlaying && !player.isPaused && player.currentTrack == null) {
-            startReadingTrack(trackTitle, subtitle, speechText, player)
+            startReadingTrack(
+                title = trackTitle,
+                subtitle = subtitle,
+                textProvider = { TtsTextCleaner.formatSectionForSpeech(title, subtitle, content) },
+                emptyMessage = "No content available to read for \"$title\".",
+                player = player
+            )
             return
         }
 
-        scope.launch {
-            statusMessage = "Queuing \"$title\"..."
-            try {
-                val res = synthesizeAudio(speechText, trackTitle)
-                if (res.isSuccess) {
-                    val file = res.getOrThrow()
-                    val durationMs = computeDurationMs(file)
-                    val track = AudioTrack(
-                        file = file,
-                        title = trackTitle,
-                        subtitle = subtitle,
-                        durationMs = durationMs
-                    )
-                    queueMutex.withLock {
-                        player.enqueueTrack(track)
-                    }
-                    statusMessage = "Added \"$title\" to queue (${player.playlist.size} total)"
-                } else {
-                    statusMessage = "Failed to queue \"$title\": ${res.exceptionOrNull()?.message}"
-                }
-            } catch (e: Exception) {
-                statusMessage = "Error queuing \"$title\": ${e.message}"
-            }
-        }
+        launchQueuedTrack(
+            trackTitle = trackTitle,
+            subtitle = subtitle,
+            queuingLabel = "\"$title\"",
+            queuedMessage = { count -> "Added \"$title\" to queue ($count total)" },
+            emptyMessage = "No content available to read for \"$title\".",
+            textProvider = { TtsTextCleaner.formatSectionForSpeech(title, subtitle, content) },
+            player = player
+        )
     }
 
     /**
@@ -636,13 +635,18 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatParagraphForSpeech(paragraphText)
-        if (speechText.isBlank()) {
+        if (!TtsTextCleaner.hasSpeakableText(paragraphText)) {
             statusMessage = "No speakable text available in paragraph ${paragraphIndex + 1}."
             return
         }
 
-        startReadingTrack(trackTitle, subtitle, speechText, player)
+        startReadingTrack(
+            title = trackTitle,
+            subtitle = subtitle,
+            textProvider = { TtsTextCleaner.formatParagraphForSpeech(paragraphText) },
+            emptyMessage = "No speakable text available in paragraph ${paragraphIndex + 1}.",
+            player = player
+        )
     }
 
     /**
@@ -663,41 +667,31 @@ class TtsService(
             return
         }
 
-        val speechText = TtsTextCleaner.formatParagraphForSpeech(paragraphText)
-        if (speechText.isBlank()) {
+        if (!TtsTextCleaner.hasSpeakableText(paragraphText)) {
             statusMessage = "No speakable text available in paragraph ${paragraphIndex + 1}."
             return
         }
 
         if (!player.isPlaying && !player.isPaused && player.currentTrack == null) {
-            startReadingTrack(trackTitle, subtitle, speechText, player)
+            startReadingTrack(
+                title = trackTitle,
+                subtitle = subtitle,
+                textProvider = { TtsTextCleaner.formatParagraphForSpeech(paragraphText) },
+                emptyMessage = "No speakable text available in paragraph ${paragraphIndex + 1}.",
+                player = player
+            )
             return
         }
 
-        scope.launch {
-            statusMessage = "Queuing paragraph ${paragraphIndex + 1}..."
-            try {
-                val res = synthesizeAudio(speechText, trackTitle)
-                if (res.isSuccess) {
-                    val file = res.getOrThrow()
-                    val durationMs = computeDurationMs(file)
-                    val track = AudioTrack(
-                        file = file,
-                        title = trackTitle,
-                        subtitle = subtitle,
-                        durationMs = durationMs
-                    )
-                    queueMutex.withLock {
-                        player.enqueueTrack(track)
-                    }
-                    statusMessage = "Added paragraph ${paragraphIndex + 1} to queue (${player.playlist.size} total)"
-                } else {
-                    statusMessage = "Failed to queue paragraph ${paragraphIndex + 1}: ${res.exceptionOrNull()?.message}"
-                }
-            } catch (e: Exception) {
-                statusMessage = "Error queuing paragraph ${paragraphIndex + 1}: ${e.message}"
-            }
-        }
+        launchQueuedTrack(
+            trackTitle = trackTitle,
+            subtitle = subtitle,
+            queuingLabel = "paragraph ${paragraphIndex + 1}",
+            queuedMessage = { count -> "Added paragraph ${paragraphIndex + 1} to queue ($count total)" },
+            emptyMessage = "No speakable text available in paragraph ${paragraphIndex + 1}.",
+            textProvider = { TtsTextCleaner.formatParagraphForSpeech(paragraphText) },
+            player = player
+        )
     }
 
     /**
@@ -715,13 +709,66 @@ class TtsService(
             return
         }
 
-        startReadingTrack(title, "Voice Preview", sampleText, player)
+        startReadingTrack(
+            title = title,
+            subtitle = "Voice Preview",
+            textProvider = { sampleText },
+            emptyMessage = null,
+            player = player
+        )
+    }
+
+    private fun launchQueuedTrack(
+        trackTitle: String,
+        subtitle: String,
+        queuingLabel: String,
+        queuedMessage: (Int) -> String,
+        emptyMessage: String? = null,
+        textProvider: () -> String,
+        player: AudioBiblePlayer
+    ) {
+        lateinit var job: Job
+        job = scope.launch {
+            statusMessage = "Queuing $queuingLabel..."
+            try {
+                val speechText = withContext(Dispatchers.Default) { textProvider() }
+                if (speechText.isBlank()) {
+                    emptyMessage?.let { statusMessage = it }
+                    return@launch
+                }
+                val res = synthesizeAudio(speechText, trackTitle)
+                if (res.isSuccess) {
+                    val file = res.getOrThrow()
+                    val durationMs = computeDurationMs(file)
+                    val track = AudioTrack(
+                        file = file,
+                        title = trackTitle,
+                        subtitle = subtitle,
+                        durationMs = durationMs
+                    )
+                    queueMutex.withLock {
+                        player.enqueueTrack(track)
+                    }
+                    statusMessage = queuedMessage(player.playlist.size)
+                } else {
+                    statusMessage = "Failed to queue $queuingLabel: ${res.exceptionOrNull()?.message}"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                statusMessage = "Error queuing $queuingLabel: ${e.message}"
+            } finally {
+                activeQueueJobs.remove(job)
+            }
+        }
+        activeQueueJobs.add(job)
     }
 
     private fun startReadingTrack(
         title: String,
         subtitle: String,
-        text: String,
+        textProvider: () -> String,
+        emptyMessage: String?,
         player: AudioBiblePlayer
     ) {
         activeJob?.cancel()
@@ -731,6 +778,11 @@ class TtsService(
             statusMessage = "Generating speech for $title..."
 
             try {
+                val text = withContext(Dispatchers.Default) { textProvider() }
+                if (text.isBlank()) {
+                    emptyMessage?.let { statusMessage = it }
+                    return@launch
+                }
                 val res = synthesizeAudio(text, title)
                 if (res.isSuccess) {
                     val file = res.getOrThrow()
@@ -747,6 +799,8 @@ class TtsService(
                     val err = res.exceptionOrNull()?.message ?: "Unknown error"
                     statusMessage = "TTS error: $err"
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 statusMessage = "TTS error: ${e.message}"
             } finally {
@@ -758,9 +812,25 @@ class TtsService(
     fun stopReading(player: AudioBiblePlayer) {
         activeJob?.cancel()
         activeJob = null
+        cancelAllQueueJobs()
         isSynthesizing = false
         currentReadingTitle = null
         player.stop()
+    }
+
+    private fun cancelAllQueueJobs() {
+        val snapshot = synchronized(activeQueueJobs) { activeQueueJobs.toList().also { activeQueueJobs.clear() } }
+        snapshot.forEach { it.cancel() }
+    }
+
+    fun release() {
+        activeJob?.cancel()
+        activeJob = null
+        cancelAllQueueJobs()
+        kokoroManager.release()
+        if (ownsScope) {
+            scope.cancel()
+        }
     }
 
     fun computeDurationMs(file: File): Long {

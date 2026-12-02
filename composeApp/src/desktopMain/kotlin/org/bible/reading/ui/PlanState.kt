@@ -11,6 +11,7 @@ import org.bible.reading.dto.ExportFormat
 import org.bible.reading.dto.ReadingPlan
 import org.bible.reading.jsword.SwordManager
 import org.bible.reading.audio.service.AudioBibleService
+import org.bible.reading.notes.NotesRepository
 import org.bible.reading.strategy.ContinuationStrategy
 import org.bible.reading.strategy.ContinuationStrategyType
 import org.bible.reading.strategy.DayOfWeekStrategy
@@ -29,7 +30,8 @@ import java.time.LocalDate
 
 enum class MainAppTab(val title: String) {
     READING_PLAN("Bible Reading plan"),
-    FURTHER_STUDY("Further Study")
+    FURTHER_STUDY("Further Study"),
+    MANAGE_NOTES("Notes")
 }
 
 enum class PlanStrategyChoice(val displayName: String, val description: String) {
@@ -44,6 +46,9 @@ class PlanState(planStorageDir: File? = null) {
 
     // Repository for persisting/loading the active reading plan in the app directory
     val planRepository = ReadingPlanRepository(planStorageDir ?: swordManager.appDir)
+
+    // Shared repository for study notes across Further Study and Manage Notes
+    val notesRepository = NotesRepository(planStorageDir ?: swordManager.appDir)
 
     // Navigation Tab
     var currentTab by mutableStateOf(MainAppTab.READING_PLAN)
@@ -84,35 +89,51 @@ class PlanState(planStorageDir: File? = null) {
     private val appearancePreferencesManager = AppearancePreferencesManager(planStorageDir ?: swordManager.appDir)
     var appearancePreferences by mutableStateOf(appearancePreferencesManager.loadPreferences())
         private set
+    private var lastPersistedAppearancePreferences: AppearancePreferences = appearancePreferences
+
+    private fun saveAppearanceIfChanged(prefs: AppearancePreferences) {
+        if (prefs != lastPersistedAppearancePreferences) {
+            appearancePreferencesManager.savePreferences(prefs)
+            lastPersistedAppearancePreferences = prefs
+        }
+    }
 
     fun setThemeMode(mode: AppThemeMode) {
         val updated = appearancePreferences.copy(themeMode = mode)
         appearancePreferences = updated
-        appearancePreferencesManager.savePreferences(updated)
+        saveAppearanceIfChanged(updated)
     }
 
     fun setFontSelection(fontSelection: String) {
         val updated = appearancePreferences.copy(fontSelection = FontCatalog.normalizeSelection(fontSelection))
         appearancePreferences = updated
-        appearancePreferencesManager.savePreferences(updated)
+        saveAppearanceIfChanged(updated)
     }
 
     fun setCustomThemeColors(colors: CustomThemeColors, persist: Boolean = true) {
         val updated = appearancePreferences.copy(customColors = colors)
         appearancePreferences = updated
         if (persist) {
-            appearancePreferencesManager.savePreferences(updated)
+            saveAppearanceIfChanged(updated)
         }
     }
 
     fun persistAppearancePreferences() {
-        appearancePreferencesManager.savePreferences(appearancePreferences)
+        saveAppearanceIfChanged(appearancePreferences)
     }
 
     fun resetAppearancePreferences() {
         val defaults = AppearancePreferences()
         appearancePreferences = defaults
-        appearancePreferencesManager.savePreferences(defaults)
+        saveAppearanceIfChanged(defaults)
+    }
+
+    fun shutdown() {
+        persistAppearancePreferences()
+        ttsService.release()
+        audioService.release()
+        notesRepository.close()
+        swordManager.close()
     }
 
     // Strategy selection
@@ -220,10 +241,27 @@ class PlanState(planStorageDir: File? = null) {
         )
     }
 
+    private var cachedPlanForIndex: ReadingPlan? = null
+    private var cachedReadingIndexByDate: Map<LocalDate, Int> = emptyMap()
+
+    private fun indexOfDailyReading(plan: ReadingPlan, current: DailyReading): Int {
+        if (cachedPlanForIndex !== plan) {
+            cachedReadingIndexByDate = buildMap(plan.readings.size) {
+                plan.readings.forEachIndexed { idx, dr -> putIfAbsent(dr.date, idx) }
+            }
+            cachedPlanForIndex = plan
+        }
+        val idx = cachedReadingIndexByDate[current.date]
+        if (idx != null && plan.readings.getOrNull(idx) == current) {
+            return idx
+        }
+        return plan.readings.indexOf(current)
+    }
+
     fun navigateDailyReading(offset: Int) {
         val plan = readingPlan ?: return
         val current = viewingDailyReading ?: return
-        val currentIndex = plan.readings.indexOf(current)
+        val currentIndex = indexOfDailyReading(plan, current)
         if (currentIndex != -1) {
             val newIndex = currentIndex + offset
             if (newIndex in plan.readings.indices) {
@@ -235,14 +273,14 @@ class PlanState(planStorageDir: File? = null) {
     fun hasPreviousDailyReading(): Boolean {
         val plan = readingPlan ?: return false
         val current = viewingDailyReading ?: return false
-        val currentIndex = plan.readings.indexOf(current)
+        val currentIndex = indexOfDailyReading(plan, current)
         return currentIndex > 0
     }
 
     fun hasNextDailyReading(): Boolean {
         val plan = readingPlan ?: return false
         val current = viewingDailyReading ?: return false
-        val currentIndex = plan.readings.indexOf(current)
+        val currentIndex = indexOfDailyReading(plan, current)
         return currentIndex != -1 && currentIndex < plan.readings.lastIndex
     }
 

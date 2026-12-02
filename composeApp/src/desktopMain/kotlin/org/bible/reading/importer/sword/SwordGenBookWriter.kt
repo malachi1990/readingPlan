@@ -4,9 +4,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.bible.reading.importer.model.ImportedBook
 import org.bible.reading.importer.osis.OsisConverter
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -48,75 +49,87 @@ object SwordGenBookWriter {
         val idxFile = File(moduleDir, "$initialsLower.idx")
         val confFile = File(modsDir, "$initialsLower.conf")
 
-        // 2. Compile chapters to OSIS and write .bdt
-        val bdtStream = ByteArrayOutputStream()
-        val chapterRecords = mutableListOf<ChapterRecord>()
+        // 2. Compile chapters to OSIS and stream directly to .bdt (avoids buffering entire book twice in RAM)
+        val chapterRecords = ArrayList<ChapterRecord>(book.chapters.size)
+        var bdtOffset = 0
 
-        for ((index, ch) in book.chapters.withIndex()) {
-            val osisXml = OsisConverter.toOsisSection(ch)
-            val osisBytes = osisXml.toByteArray(StandardCharsets.UTF_8)
+        BufferedOutputStream(FileOutputStream(bdtFile), 64 * 1024).use { bdtOut ->
+            for ((index, ch) in book.chapters.withIndex()) {
+                val osisXml = OsisConverter.toOsisSection(ch)
+                val osisBytes = osisXml.toByteArray(StandardCharsets.UTF_8)
 
-            val offset = bdtStream.size()
-            val length = osisBytes.size
-            bdtStream.write(osisBytes)
+                val offset = bdtOffset
+                val length = osisBytes.size
+                bdtOut.write(osisBytes)
+                bdtOffset += length
 
-            val sanitizedTitle = ch.title
-                .replace("/", "-")
-                .replace("\\", "-")
-                .trim()
-                .ifBlank { "Chapter ${index + 1}" }
+                val sanitizedTitle = ch.title
+                    .replace("/", "-")
+                    .replace("\\", "-")
+                    .trim()
+                    .ifBlank { "Chapter ${index + 1}" }
 
-            chapterRecords.add(
-                ChapterRecord(
-                    title = sanitizedTitle,
-                    bdtOffset = offset,
-                    bdtLength = length
+                chapterRecords.add(
+                    ChapterRecord(
+                        title = sanitizedTitle,
+                        bdtOffset = offset,
+                        bdtLength = length
+                    )
                 )
-            )
+            }
+            bdtOut.flush()
         }
 
-        // 3. Encode tree nodes to .dat and generate .idx offsets
+        // 3. Stream tree nodes directly to .dat and record .idx offsets
         // Node 0: Root node
         // Nodes 1..N: Chapters
-        val datStream = ByteArrayOutputStream()
-        val idxOffsets = mutableListOf<Int>()
-
         val totalNodes = 1 + chapterRecords.size
+        val idxOffsets = IntArray(totalNodes)
+        val headerScratch = ByteArray(12)
+        val sizeScratch = ByteArray(2)
+        val userDataScratch = ByteArray(8)
+        var datOffset = 0
 
-        // Encode Root Node (Node 0)
-        idxOffsets.add(datStream.size())
-        val firstChildIdx = if (chapterRecords.isNotEmpty()) 1 * 4 else -1
-        writeTreeNode(
-            out = datStream,
-            parentIdx = -1,
-            nextSiblingIdx = -1,
-            firstChildIdx = firstChildIdx,
-            name = "",
-            userData = null
-        )
-
-        // Encode Chapter Nodes (Nodes 1..N)
-        for ((i, record) in chapterRecords.withIndex()) {
-            val nodeIndex = i + 1
-            idxOffsets.add(datStream.size())
-
-            val parentIdx = 0 // Offset in .idx for Root
-            val nextSiblingIdx = if (nodeIndex < chapterRecords.size) (nodeIndex + 1) * 4 else -1
-            val firstChild = -1 // Leaves
-
-            // 8-byte userData: 4 bytes LE offset, 4 bytes LE length
-            val userData = ByteArray(8)
-            encodeLE32(record.bdtOffset, userData, 0)
-            encodeLE32(record.bdtLength, userData, 4)
-
-            writeTreeNode(
-                out = datStream,
-                parentIdx = parentIdx,
-                nextSiblingIdx = nextSiblingIdx,
-                firstChildIdx = firstChild,
-                name = record.title,
-                userData = userData
+        BufferedOutputStream(FileOutputStream(datFile), 32 * 1024).use { datOut ->
+            // Encode Root Node (Node 0)
+            idxOffsets[0] = datOffset
+            val firstChildIdx = if (chapterRecords.isNotEmpty()) 1 * 4 else -1
+            datOffset += writeTreeNode(
+                out = datOut,
+                headerScratch = headerScratch,
+                sizeScratch = sizeScratch,
+                parentIdx = -1,
+                nextSiblingIdx = -1,
+                firstChildIdx = firstChildIdx,
+                name = "",
+                userData = null
             )
+
+            // Encode Chapter Nodes (Nodes 1..N)
+            for ((i, record) in chapterRecords.withIndex()) {
+                val nodeIndex = i + 1
+                idxOffsets[nodeIndex] = datOffset
+
+                val parentIdx = 0 // Offset in .idx for Root
+                val nextSiblingIdx = if (nodeIndex < chapterRecords.size) (nodeIndex + 1) * 4 else -1
+                val firstChild = -1 // Leaves
+
+                // 8-byte userData: 4 bytes LE offset, 4 bytes LE length
+                encodeLE32(record.bdtOffset, userDataScratch, 0)
+                encodeLE32(record.bdtLength, userDataScratch, 4)
+
+                datOffset += writeTreeNode(
+                    out = datOut,
+                    headerScratch = headerScratch,
+                    sizeScratch = sizeScratch,
+                    parentIdx = parentIdx,
+                    nextSiblingIdx = nextSiblingIdx,
+                    firstChildIdx = firstChild,
+                    name = record.title,
+                    userData = userDataScratch
+                )
+            }
+            datOut.flush()
         }
 
         // 4. Encode .idx (array of 32-bit LE dat offsets)
@@ -124,13 +137,9 @@ object SwordGenBookWriter {
         for ((idx, datOffset) in idxOffsets.withIndex()) {
             encodeLE32(datOffset, idxBytes, idx * 4)
         }
-
-        // 5. Write binary files
-        FileOutputStream(bdtFile).use { it.write(bdtStream.toByteArray()) }
-        FileOutputStream(datFile).use { it.write(datStream.toByteArray()) }
         FileOutputStream(idxFile).use { it.write(idxBytes) }
 
-        // 6. Write .conf file
+        // 5. Write .conf file
         writeConfigFile(confFile, initials, initialsLower, book)
 
         CompilationResult(
@@ -145,35 +154,38 @@ object SwordGenBookWriter {
     }
 
     private fun writeTreeNode(
-        out: ByteArrayOutputStream,
+        out: OutputStream,
+        headerScratch: ByteArray,
+        sizeScratch: ByteArray,
         parentIdx: Int,
         nextSiblingIdx: Int,
         firstChildIdx: Int,
         name: String,
         userData: ByteArray?
-    ) {
-        val header = ByteArray(12)
-        encodeLE32(parentIdx, header, 0)
-        encodeLE32(nextSiblingIdx, header, 4)
-        encodeLE32(firstChildIdx, header, 8)
-        out.write(header)
+    ): Int {
+        encodeLE32(parentIdx, headerScratch, 0)
+        encodeLE32(nextSiblingIdx, headerScratch, 4)
+        encodeLE32(firstChildIdx, headerScratch, 8)
+        out.write(headerScratch)
 
         // Null-terminated UTF-8 string for name
         val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
         out.write(nameBytes)
         out.write(0) // Null terminator
+        var bytesWritten = 12 + nameBytes.size + 1
 
         // User data: 2 bytes LE size, then bytes
         if (userData != null && userData.isNotEmpty()) {
-            val sizeBytes = ByteArray(2)
-            encodeLE16(userData.size, sizeBytes, 0)
-            out.write(sizeBytes)
+            encodeLE16(userData.size, sizeScratch, 0)
+            out.write(sizeScratch)
             out.write(userData)
+            bytesWritten += 2 + userData.size
         } else {
-            val sizeBytes = ByteArray(2)
-            encodeLE16(0, sizeBytes, 0)
-            out.write(sizeBytes)
+            encodeLE16(0, sizeScratch, 0)
+            out.write(sizeScratch)
+            bytesWritten += 2
         }
+        return bytesWritten
     }
 
     private fun writeConfigFile(

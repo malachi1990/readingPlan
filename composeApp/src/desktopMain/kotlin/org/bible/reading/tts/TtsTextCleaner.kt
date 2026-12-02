@@ -27,6 +27,27 @@ object TtsTextCleaner {
     }
 
     /**
+     * Fast check equivalent to `cleanForSpeech(rawText).any { it.isLetterOrDigit() }`.
+     * Avoids running the full multi-regex cleaning pipeline for ordinary prose paragraphs.
+     */
+    fun hasSpeakableText(rawText: String): Boolean {
+        if (rawText.isBlank()) return false
+        // Fast path when no XML tags, footnote markers, or morphology colons are present
+        if (!rawText.contains('<') && !rawText.contains('[') && !rawText.contains('(') && !rawText.contains(':')) {
+            for (i in rawText.indices) {
+                val ch = rawText[i]
+                if (ch.isLetter()) {
+                    // Strong's regex only strips standalone G/H followed by digits
+                    if (ch != 'G' && ch != 'H') return true
+                    val next = rawText.getOrNull(i + 1)
+                    if (next == null || !next.isDigit()) return true
+                }
+            }
+        }
+        return cleanForSpeech(rawText).any { it.isLetterOrDigit() }
+    }
+
+    /**
      * Cleans raw Sword or book module text into clean, pronounceable sentences.
      */
     fun cleanForSpeech(rawText: String): String {
@@ -89,7 +110,19 @@ object TtsTextCleaner {
      * Formats a general book / dictionary section for speech.
      */
     fun formatSectionForSpeech(title: String, subtitle: String, text: String): String {
-        val cleanBody = cleanForSpeech(text)
+        val normalizedTitle = cleanForSpeech(title)
+        val bodyText = if (normalizedTitle.isNotBlank()) {
+            val paragraphs = splitIntoParagraphs(text)
+            if (paragraphs.size > 1 && cleanForSpeech(paragraphs.first()).equals(normalizedTitle, ignoreCase = true)) {
+                paragraphs.drop(1).joinToString("\n\n")
+            } else {
+                text
+            }
+        } else {
+            text
+        }
+
+        val cleanBody = cleanForSpeech(bodyText)
         if (cleanBody.isBlank()) return ""
         val intro = if (subtitle.isNotBlank() && !title.contains(subtitle, ignoreCase = true)) {
             "$title, from $subtitle."

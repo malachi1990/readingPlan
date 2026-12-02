@@ -2,9 +2,18 @@ package org.bible.reading.jsword
 
 import org.bible.reading.dto.Bible
 import org.bible.reading.dto.Reading
+import org.crosswire.jsword.book.BookCategory
 import org.crosswire.jsword.book.BookData
 import org.crosswire.jsword.book.OSISUtil
+import org.crosswire.jsword.book.basic.AbstractBook
+import org.crosswire.jsword.book.basic.DefaultBookMetaData
+import org.crosswire.jsword.book.sword.SwordBookDriver
+import org.crosswire.jsword.book.sword.processing.RawTextToXmlProcessor
+import org.crosswire.jsword.passage.DefaultKeyList
+import org.crosswire.jsword.passage.DefaultLeafKeyList
+import org.crosswire.jsword.passage.Key
 import org.crosswire.jsword.passage.Verse
+import org.jdom2.Content
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
@@ -135,5 +144,59 @@ class SwordManagerTest {
             fallbackManager.selectedBible?.initials,
             "Missing saved Bible should fall back to first installed Bible"
         )
+    }
+
+    @Test
+    fun testGetBookKeysReturnsAllKeysWithout1000Cap() {
+        val manager = SwordManager()
+        val totalEntries = 1250
+
+        fun createSyntheticKeyBook(rootKey: Key): AbstractBook {
+            val meta = DefaultBookMetaData(
+                SwordBookDriver.instance(),
+                "Large Synthetic Work",
+                BookCategory.GENERAL_BOOK
+            )
+            return object : AbstractBook(meta, null) {
+                override fun getGlobalKeyList(): Key = rootKey
+                override fun contains(key: Key): Boolean = false
+                override fun getRawText(key: Key): String = ""
+                override fun getOsis(key: Key, processor: RawTextToXmlProcessor): MutableList<Content> = mutableListOf()
+                override fun getOsisIterator(key: Key, allowEmpty: Boolean, allowGenTitles: Boolean): MutableIterator<Content> =
+                    mutableListOf<Content>().iterator()
+                override fun setRawText(key: Key, rawData: String) {}
+                override fun setAliasKey(alias: Key, source: Key) {}
+                override fun getValidKey(name: String): Key = DefaultLeafKeyList(name)
+                override fun getKey(name: String): Key = DefaultLeafKeyList(name)
+                override fun createEmptyKeyList(): Key = DefaultKeyList(null, "Empty")
+                override fun isWritable(): Boolean = false
+            }
+        }
+
+        // 1. Hierarchical key tree (childCount > 0 branch)
+        val treeChildren = (1..totalEntries).map { idx -> DefaultLeafKeyList("Section $idx") }
+        val treeRoot = object : DefaultKeyList(null, "Root") {
+            override fun getChildCount(): Int = treeChildren.size
+            override fun get(index: Int): Key = treeChildren[index]
+        }
+        val treeKeys = manager.getBookKeys(createSyntheticKeyBook(treeRoot))
+        assertEquals(totalEntries, treeKeys.size, "Tree-based general book should not be capped at 1000 keys")
+        assertEquals("Section 1", treeKeys.first().name)
+        assertEquals("Section $totalEntries", treeKeys.last().name)
+
+        // 2. Flat key list (childCount == 0 branch)
+        val flatRoot = DefaultKeyList(null, "FlatRoot").apply {
+            for (idx in 1..totalEntries) {
+                addAll(DefaultLeafKeyList("Entry $idx"))
+            }
+        }
+        val flatBook = createSyntheticKeyBook(flatRoot)
+        val flatKeys = manager.getBookKeys(flatBook)
+        assertEquals(totalEntries, flatKeys.size, "Flat key book should not be capped at 1000 keys")
+        assertEquals("Entry 1", flatKeys.first().name)
+        assertEquals("Entry $totalEntries", flatKeys.last().name)
+
+        // Explicit maxLimit still works if passed
+        assertEquals(50, manager.getBookKeys(flatBook, maxLimit = 50).size)
     }
 }

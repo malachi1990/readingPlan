@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.bible.reading.audio.player.AudioBiblePlayer
@@ -519,6 +520,43 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
     val prefs = ttsService.preferences
     val kokoroMgr = ttsService.kokoroManager
 
+    // Local draft fields so typing doesn't synchronously write prefs to disk or spawn subprocess probes per keystroke.
+    var pythonPathDraft by remember(prefs.kokoroPythonPath) { mutableStateOf(prefs.kokoroPythonPath) }
+    var binaryPathDraft by remember(prefs.kokoroBinaryPath) { mutableStateOf(prefs.kokoroBinaryPath) }
+    var voicesPathDraft by remember(prefs.kokoroVoicesPath) { mutableStateOf(prefs.kokoroVoicesPath) }
+
+    LaunchedEffect(pythonPathDraft) {
+        if (pythonPathDraft.trim() != prefs.kokoroPythonPath) {
+            delay(350L)
+            ttsService.setKokoroPythonPath(pythonPathDraft)
+        }
+    }
+    LaunchedEffect(binaryPathDraft) {
+        if (binaryPathDraft.trim() != prefs.kokoroBinaryPath) {
+            delay(350L)
+            ttsService.setKokoroBinaryPath(binaryPathDraft)
+        }
+    }
+    LaunchedEffect(voicesPathDraft) {
+        if (voicesPathDraft.trim() != prefs.kokoroVoicesPath) {
+            delay(350L)
+            ttsService.setKokoroVoicesPath(voicesPathDraft)
+        }
+    }
+    DisposableEffect(ttsService) {
+        onDispose {
+            if (pythonPathDraft.trim() != ttsService.preferences.kokoroPythonPath) {
+                ttsService.setKokoroPythonPath(pythonPathDraft)
+            }
+            if (binaryPathDraft.trim() != ttsService.preferences.kokoroBinaryPath) {
+                ttsService.setKokoroBinaryPath(binaryPathDraft)
+            }
+            if (voicesPathDraft.trim() != ttsService.preferences.kokoroVoicesPath) {
+                ttsService.setKokoroVoicesPath(voicesPathDraft)
+            }
+        }
+    }
+
     val resolvedPaths by produceState<KokoroResolvedPathsUi?>(
         initialValue = null,
         key1 = prefs.kokoroPythonPath,
@@ -561,6 +599,9 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
 
                 TextButton(
                     onClick = {
+                        pythonPathDraft = ""
+                        binaryPathDraft = ""
+                        voicesPathDraft = ""
                         ttsService.setKokoroPythonPath("")
                         ttsService.setKokoroBinaryPath("")
                         ttsService.setKokoroVoicesPath("")
@@ -624,8 +665,8 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
-                        value = prefs.kokoroPythonPath,
-                        onValueChange = { ttsService.setKokoroPythonPath(it) },
+                        value = pythonPathDraft,
+                        onValueChange = { pythonPathDraft = it },
                         placeholder = { Text("Auto-detect (e.g. ~/.local/share/pipx/venvs/kokoro-onnx/bin/python3)") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
@@ -633,6 +674,7 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                     OutlinedButton(
                         onClick = {
                             TtsFileUtils.openFileChooser("Select Python Executable") { file ->
+                                pythonPathDraft = file.absolutePath
                                 ttsService.setKokoroPythonPath(file.absolutePath)
                             }
                         },
@@ -670,8 +712,8 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
-                        value = prefs.kokoroBinaryPath,
-                        onValueChange = { ttsService.setKokoroBinaryPath(it) },
+                        value = binaryPathDraft,
+                        onValueChange = { binaryPathDraft = it },
                         placeholder = { Text("Default: kokoro.onnx") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
@@ -682,6 +724,7 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                                 title = "Select Kokoro Model File (.onnx)",
                                 allowedExtensions = listOf("onnx", "bin")
                             ) { file ->
+                                binaryPathDraft = file.absolutePath
                                 ttsService.setKokoroBinaryPath(file.absolutePath)
                             }
                         },
@@ -719,8 +762,8 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
-                        value = prefs.kokoroVoicesPath,
-                        onValueChange = { ttsService.setKokoroVoicesPath(it) },
+                        value = voicesPathDraft,
+                        onValueChange = { voicesPathDraft = it },
                         placeholder = { Text("Default: voices-v1.0.bin") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
@@ -731,6 +774,7 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                                 title = "Select Voices File (.bin)",
                                 allowedExtensions = listOf("bin", "json")
                             ) { file ->
+                                voicesPathDraft = file.absolutePath
                                 ttsService.setKokoroVoicesPath(file.absolutePath)
                             }
                         },
@@ -866,6 +910,8 @@ private fun PlaybackAndCacheSettingsSection(
     onClearCache: () -> Unit
 ) {
     val prefs = ttsService.preferences
+    var speechRateDraft by remember(prefs.speechRate) { mutableFloatStateOf(prefs.speechRate) }
+    var sentenceSilenceDraft by remember(prefs.sentenceSilence) { mutableFloatStateOf(prefs.sentenceSilence) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -887,7 +933,7 @@ private fun PlaybackAndCacheSettingsSection(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${String.format(java.util.Locale.US, "%.2f", prefs.speechRate)}x",
+                        text = "${String.format(java.util.Locale.US, "%.2f", speechRateDraft)}x",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
@@ -895,8 +941,9 @@ private fun PlaybackAndCacheSettingsSection(
                 }
                 Spacer(Modifier.height(6.dp))
                 Slider(
-                    value = prefs.speechRate,
-                    onValueChange = { ttsService.setSpeechRate(it) },
+                    value = speechRateDraft,
+                    onValueChange = { speechRateDraft = it },
+                    onValueChangeFinished = { ttsService.setSpeechRate(speechRateDraft) },
                     valueRange = 0.75f..1.5f,
                     steps = 6
                 )
@@ -927,7 +974,7 @@ private fun PlaybackAndCacheSettingsSection(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${String.format(java.util.Locale.US, "%.1f", prefs.sentenceSilence)}s",
+                        text = "${String.format(java.util.Locale.US, "%.1f", sentenceSilenceDraft)}s",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
@@ -935,8 +982,9 @@ private fun PlaybackAndCacheSettingsSection(
                 }
                 Spacer(Modifier.height(6.dp))
                 Slider(
-                    value = prefs.sentenceSilence,
-                    onValueChange = { ttsService.setSentenceSilence(it) },
+                    value = sentenceSilenceDraft,
+                    onValueChange = { sentenceSilenceDraft = it },
+                    onValueChangeFinished = { ttsService.setSentenceSilence(sentenceSilenceDraft) },
                     valueRange = 0.0f..0.5f,
                     steps = 4
                 )

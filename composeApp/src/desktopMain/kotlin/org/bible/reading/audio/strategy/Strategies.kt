@@ -140,14 +140,27 @@ class CustomRegexAudioStrategy(
     override val displayName: String = "Custom Regular Expression"
     override val description: String = "User-defined regex pattern with capture groups for book and chapter"
 
+    @Volatile
+    private var cachedPattern: String? = null
+    @Volatile
+    private var cachedRegex: Regex? = null
+
+    private fun getCompiledRegex(pattern: String): Regex? {
+        if (cachedPattern == pattern) return cachedRegex
+        val compiled = try {
+            Regex(pattern)
+        } catch (_: Exception) {
+            null
+        }
+        cachedRegex = compiled
+        cachedPattern = pattern
+        return compiled
+    }
+
     override fun parse(file: File): AudioChapterMatch? {
         if (customPattern.isBlank()) return null
         val name = file.nameWithoutExtension.trim()
-        val regex = try {
-            Regex(customPattern)
-        } catch (_: Exception) {
-            return null
-        }
+        val regex = getCompiledRegex(customPattern) ?: return null
 
         val match = regex.find(name) ?: return null
         if (bookGroupIndex > match.groupValues.lastIndex || chapterGroupIndex > match.groupValues.lastIndex) {

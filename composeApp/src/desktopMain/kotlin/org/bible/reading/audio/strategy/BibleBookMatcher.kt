@@ -8,6 +8,8 @@ import org.bible.reading.dto.Bible
  */
 object BibleBookMatcher {
 
+    private val NON_ALPHANUMERIC_REGEX = Regex("""[^a-z0-9]""")
+
     private val aliasMap: Map<String, Bible> = buildMap {
         for (b in Bible.entries) {
             // Canonical book name (e.g. "Genesis", "1 John")
@@ -121,6 +123,6 @@ object BibleBookMatcher {
             .replace("i_", "1")
             .replace("ii_", "2")
             .replace("iii_", "3")
-            .replace(Regex("""[^a-z0-9]"""), "")
+            .replace(NON_ALPHANUMERIC_REGEX, "")
     }
 }

@@ -3,6 +3,7 @@ package org.bible.reading.importer.pdf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.apache.pdfbox.Loader
+import org.apache.pdfbox.cos.COSDictionary
 import org.apache.pdfbox.pdmodel.PDDocument
 import org.apache.pdfbox.pdmodel.PDPage
 import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
@@ -15,6 +16,8 @@ import org.bible.reading.importer.model.ImportedBookMetadata
 import org.bible.reading.importer.model.ImportedChapter
 import java.io.File
 import java.io.Writer
+import java.util.Arrays
+import java.util.IdentityHashMap
 import kotlin.math.abs
 
 /**
@@ -54,18 +57,32 @@ object PdfReader {
         """^(?:[-•*▪◦]|\d+[.)]|[A-Za-z][.)]|(?:Reply|Illustration|Note|Answer|Question|Q\d*|A\d*):)\s+"""
     )
     private val hyphenWrapRegex = Regex("""[A-Za-z]-$""")
+    private val whitespaceRegex = Regex("""\s+""")
+    private val headingRegex = Regex(
+        """(?im)^\s*((?:chapter|section|part|book|psalm|act|canto)\s+(?:\d+|[ivxlcdm]+|[a-z]+))[^\r\n]*"""
+    )
+    private val blankLineRegex = Regex("""\r?\n(?:[ \t\u00A0]*\r?\n)+""")
+    private val markerRegex = Regex(
+        """${Regex.escape(PARA_START_MARKER)}(.*?)${Regex.escape(PARA_END_MARKER)}""",
+        RegexOption.DOT_MATCHES_ALL
+    )
 
     private val standaloneArabicPageRegex = Regex(
         """^(?:page\s+|p\.?\s*)?\d{1,5}$""",
         RegexOption.IGNORE_CASE
     )
     private val standaloneLowerRomanPageRegex = Regex("""^[ivxlcdm]{1,7}$""")
-    private val leadingPageNumberRegex = Regex("""^\d{1,5}(?:\s*[|\-–—•·]\s*|\s+)(?=\S)""")
+    private val lowerRomanNumeralToken = """(?:m{1,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})|(?:cm|cd|d?c{1,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})|(?:xc|xl|l?x{1,3})(?:ix|iv|v?i{0,3})|(?:ix|iv|v?i{2,3}|v))"""
+    private val leadingPageNumberRegex = Regex(
+        """^(?:\d{1,5}|(?:page|p\.?)\s+[ivxlcdm]{1,7}|$lowerRomanNumeralToken)(?:\s*[|\-–—•·]\s*|\s+)(?=\S)"""
+    )
     private val trailingPageNumberRegex = Regex(
-        """^(.+?)(?:\s*[|\-–—•·]\s*|\s+)(?:page\s+|p\.?\s*)?(\d{1,5})$""",
+        """^(.+?)(?:\s*[|\-–—•·]\s*|\s+)(?:(?:[Pp]age|[Pp]\.?)\s+)?(\d{1,5}|$lowerRomanNumeralToken)$"""
+    )
+    private val trailingExplicitDelimiterRegex = Regex(
+        """^(.+?)\s*[|\-–—•·]\s*(?:(?:page|p\.?)\s*)?(?:\d{1,5}|[ivxlcdm]{1,7})$""",
         RegexOption.IGNORE_CASE
     )
-    private val trailingExplicitDelimiterRegex = Regex("""^(.+?)\s*[|\-–—•·]\s*(?:page\s+|p\.?\s*)?\d{1,5}$""", RegexOption.IGNORE_CASE)
     private val structuralNumberPrefixWords = setOf(
         "chapter", "chap", "ch", "section", "sec", "part", "pt", "book", "bk",
         "psalm", "ps", "act", "scene", "canto", "lesson", "question", "q",
@@ -114,6 +131,7 @@ object PdfReader {
         private val lineBuilder = StringBuilder()
         private val linePositions = mutableListOf<TextPosition>()
         private var pendingParagraphStart = false
+        private var yScratch = FloatArray(128)
 
         init {
             sortByPosition = true
@@ -180,23 +198,41 @@ object PdfReader {
 
         private fun flushLine(endsParagraph: Boolean) {
             val text = lineBuilder.toString()
-            val nonSpacePositions = linePositions.filter { it.unicode.isNotBlank() }
-                .ifEmpty { linePositions }
-
-            val baselineY = if (nonSpacePositions.isNotEmpty()) {
-                val sortedY = nonSpacePositions.map { it.yDirAdj }.sorted()
-                sortedY[sortedY.size / 2]
-            } else {
-                currentPageHeight
+            val totalPos = linePositions.size
+            var nonSpaceCount = 0
+            for (i in 0 until totalPos) {
+                if (linePositions[i].unicode.isNotBlank()) nonSpaceCount++
             }
+            val useAllPositions = nonSpaceCount == 0
+            val effectiveCount = if (useAllPositions) totalPos else nonSpaceCount
 
-            val avgFontSize = if (nonSpacePositions.isNotEmpty()) {
-                nonSpacePositions.map { pos ->
+            val baselineY: Float
+            val avgFontSize: Float
+            if (effectiveCount > 0) {
+                if (yScratch.size < effectiveCount) {
+                    yScratch = FloatArray(maxOf(effectiveCount, yScratch.size * 2))
+                }
+                var yIdx = 0
+                var fontSum = 0.0
+                var fontCount = 0
+                for (i in 0 until totalPos) {
+                    val pos = linePositions[i]
+                    if (!useAllPositions && pos.unicode.isBlank()) continue
+                    yScratch[yIdx++] = pos.yDirAdj
                     val pt = pos.fontSizeInPt
-                    if (pt > 0f) pt else pos.heightDir
-                }.filter { it > 0f }.average().toFloat().takeIf { !it.isNaN() && it > 0f } ?: 12f
+                    val size = if (pt > 0f) pt else pos.heightDir
+                    if (size > 0f) {
+                        fontSum += size.toDouble()
+                        fontCount++
+                    }
+                }
+                Arrays.sort(yScratch, 0, effectiveCount)
+                baselineY = yScratch[effectiveCount / 2]
+                val avg = if (fontCount > 0) (fontSum / fontCount).toFloat() else Float.NaN
+                avgFontSize = if (!avg.isNaN() && avg > 0f) avg else 12f
             } else {
-                12f
+                baselineY = currentPageHeight
+                avgFontSize = 12f
             }
 
             currentPageLines.add(
@@ -279,7 +315,7 @@ object PdfReader {
 
     internal fun normalizeHeaderKey(rawText: String): NormalizedHeaderKey {
         val collapsed = rawText.replace('\u00A0', ' ')
-            .replace(Regex("""\s+"""), " ")
+            .replace(whitespaceRegex, " ")
             .trim()
         if (collapsed.isBlank()) {
             return NormalizedHeaderKey("", isStandalonePageNumber = false, hadAttachedPageNumber = false)
@@ -578,11 +614,15 @@ object PdfReader {
         return text.replace(PARA_START_MARKER, "").replace(PARA_END_MARKER, "")
     }
 
-    private fun extractChapters(document: PDDocument, defaultTitle: String): List<ImportedChapter> {
-        val totalPages = document.numberOfPages
+    private fun extractCleanPageTexts(document: PDDocument): List<String> {
         val rawPages = extractPagesWithMetadata(document)
         val cleanedPages = removeRunningHeaders(rawPages)
-        val pageTexts = cleanedPages.map { renderPageText(it) }
+        return cleanedPages.map { renderPageText(it) }
+    }
+
+    private fun extractChapters(document: PDDocument, defaultTitle: String): List<ImportedChapter> {
+        val totalPages = document.numberOfPages
+        val pageTexts = extractCleanPageTexts(document)
 
         // 1. Try reading document outline (bookmarks / TOC)
         val outline = document.documentCatalog?.documentOutline
@@ -597,7 +637,6 @@ object PdfReader {
         }
 
         // 2. Check for chapter headings across header-cleaned pages
-        val headingRegex = Regex("""(?im)^\s*((?:chapter|section|part|book|psalm|act|canto)\s+(?:\d+|[ivxlcdm]+|[a-z]+))[^\r\n]*""")
         val chapterStarts = mutableListOf<Pair<String, Int>>() // title to startPageIndex
 
         for (p in 0 until totalPages) {
@@ -622,7 +661,7 @@ object PdfReader {
                         ImportedChapter(
                             id = "ch_0",
                             title = "Introduction",
-                            rawContent = textToHtml("Introduction", frontText),
+                            rawContent = textToHtml(frontText),
                             order = 0
                         )
                     )
@@ -640,7 +679,7 @@ object PdfReader {
                     ImportedChapter(
                         id = "ch_${chapters.size + 1}",
                         title = title,
-                        rawContent = textToHtml(title, chapterBody),
+                        rawContent = textToHtml(chapterBody),
                         order = chapters.size + 1
                     )
                 )
@@ -654,7 +693,7 @@ object PdfReader {
                 ImportedChapter(
                     id = "ch_1",
                     title = defaultTitle,
-                    rawContent = textToHtml(defaultTitle, pageTexts.firstOrNull() ?: ""),
+                    rawContent = textToHtml(pageTexts.firstOrNull() ?: ""),
                     order = 1
                 )
             )
@@ -667,7 +706,7 @@ object PdfReader {
                 ImportedChapter(
                     id = "page_${index + 1}",
                     title = title,
-                    rawContent = textToHtml(title, text),
+                    rawContent = textToHtml(text),
                     order = index + 1
                 )
             }
@@ -686,7 +725,7 @@ object PdfReader {
                 ImportedChapter(
                     id = "part_${chapters.size + 1}",
                     title = title,
-                    rawContent = textToHtml(title, combinedText),
+                    rawContent = textToHtml(combinedText),
                     order = chapters.size + 1
                 )
             )
@@ -700,6 +739,10 @@ object PdfReader {
     ): List<OutlineEntry> {
         val entries = mutableListOf<OutlineEntry>()
         val totalPages = document.numberOfPages
+        val pageIndexByCos = IdentityHashMap<COSDictionary, Int>(totalPages)
+        for ((idx, pdPage) in document.pages.withIndex()) {
+            pageIndexByCos[pdPage.cosObject] = idx
+        }
 
         fun walk(item: PDOutlineItem?) {
             var current = item
@@ -711,7 +754,7 @@ object PdfReader {
                     } catch (_: Exception) {
                         null
                     }
-                    val pageIndex = if (page != null) document.pages.indexOf(page) else -1
+                    val pageIndex = if (page != null) (pageIndexByCos[page.cosObject] ?: -1) else -1
                     if (pageIndex in 0 until totalPages) {
                         entries.add(OutlineEntry(title, pageIndex))
                     }
@@ -724,7 +767,9 @@ object PdfReader {
         }
 
         walk(outline.firstChild)
-        return entries.sortedBy { it.pageIndex }
+        return entries
+            .sortedBy { it.pageIndex }
+            .distinctBy { it.pageIndex to it.title.lowercase() }
     }
 
     private fun extractChaptersFromOutline(
@@ -744,7 +789,7 @@ object PdfReader {
                     ImportedChapter(
                         id = "sec_0",
                         title = "Introduction",
-                        rawContent = textToHtml("Introduction", frontText),
+                        rawContent = textToHtml(frontText),
                         order = 0
                     )
                 )
@@ -768,7 +813,7 @@ object PdfReader {
                 ImportedChapter(
                     id = "sec_${chapters.size + 1}",
                     title = entry.title,
-                    rawContent = textToHtml(entry.title, text),
+                    rawContent = textToHtml(text),
                     order = chapters.size + 1
                 )
             )
@@ -786,13 +831,11 @@ object PdfReader {
      * - Unwrapping mid-paragraph PDF column wraps and rejoining hyphenated wrapped words
      * - Skipping empty/non-breaking-space-only spacer paragraphs.
      */
-    internal fun textToHtml(title: String, rawText: String): String {
-        val escapedTitle = escapeHtml(title)
+    internal fun textToHtml(rawText: String): String {
         val columnWidth = estimateColumnWidth(rawText)
         val rawParagraphs = splitIntoParagraphBlocks(rawText)
 
         return buildString {
-            append("<h1>").append(escapedTitle).append("</h1>\n")
             val emittedParagraphs = mutableListOf<String>()
 
             for (block in rawParagraphs) {
@@ -837,7 +880,6 @@ object PdfReader {
     }
 
     private fun splitIntoParagraphBlocks(rawText: String): List<String> {
-        val blankLineRegex = Regex("""\r?\n(?:[ \t\u00A0]*\r?\n)+""")
         val hasMarkers = rawText.contains(PARA_START_MARKER) || rawText.contains(PARA_END_MARKER)
 
         if (!hasMarkers) {
@@ -845,7 +887,6 @@ object PdfReader {
         }
 
         val blocks = mutableListOf<String>()
-        val markerRegex = Regex("""${Regex.escape(PARA_START_MARKER)}(.*?)${Regex.escape(PARA_END_MARKER)}""", RegexOption.DOT_MATCHES_ALL)
         var lastEnd = 0
 
         for (match in markerRegex.findAll(rawText)) {
@@ -890,24 +931,30 @@ object PdfReader {
             first.trimStart(' ', '\u00A0')
         }
         sb.append(firstFormatted)
+        var currentLineStart = 0
 
         for (i in 1 until nonBlankLines.size) {
             val rawNext = nonBlankLines[i].trimEnd(' ', '\u00A0')
-            val lastNl = sb.lastIndexOf('\n')
-            val currLine = if (lastNl >= 0) sb.substring(lastNl + 1) else sb.toString()
+            val currLine = sb.substring(currentLineStart)
             val currTrimmed = currLine.trimEnd('\r', ' ', '\u00A0')
 
             val nextTrimmedStart = rawNext.trimStart(' ', '\u00A0')
-            val firstWord = nextTrimmedStart.split(Regex("""\s+"""), limit = 2).firstOrNull() ?: ""
+            var firstWordLen = 0
+            while (firstWordLen < nextTrimmedStart.length) {
+                val ch = nextTrimmedStart[firstWordLen]
+                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\u000B' || ch == '\u000C') break
+                firstWordLen++
+            }
 
             val isIndented = rawNext.startsWith('\t') || rawNext.startsWith("  ")
             val hasTab = currLine.contains('\t') || rawNext.contains('\t')
             val isListOrQa = listOrQaLineRegex.containsMatchIn(nextTrimmedStart)
-            val isShortBreak = (currTrimmed.trim().length + 1 + firstWord.length) < (columnWidth * 0.78)
+            val isShortBreak = (currTrimmed.trim().length + 1 + firstWordLen) < (columnWidth * 0.78)
             val hadCarriageReturn = currLine.endsWith('\r')
 
             if (isIndented || hasTab || isListOrQa || isShortBreak || hadCarriageReturn) {
                 sb.append('\n')
+                currentLineStart = sb.length
                 sb.append(if (isIndented || hasTab) rawNext else nextTrimmedStart)
             } else if (hyphenWrapRegex.containsMatchIn(currTrimmed) &&
                 nextTrimmedStart.isNotEmpty() &&

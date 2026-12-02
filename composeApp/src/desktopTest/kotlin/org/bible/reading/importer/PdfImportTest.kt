@@ -306,9 +306,14 @@ class PdfImportTest {
         assertEquals("the geneva catechism", PdfReader.normalizeHeaderKey("13   The Geneva Catechism").key)
         assertEquals("john calvin", PdfReader.normalizeHeaderKey("John Calvin | Page 14").key)
         assertEquals("chapter 1: of faith", PdfReader.normalizeHeaderKey("Chapter 1: Of Faith   45").key)
+        assertEquals("preface", PdfReader.normalizeHeaderKey("iv   Preface").key)
+        assertEquals("preface", PdfReader.normalizeHeaderKey("Preface   viii").key)
+        assertEquals("preface", PdfReader.normalizeHeaderKey("Preface | xii").key)
+        assertEquals("preface", PdfReader.normalizeHeaderKey("Preface - Page ix").key)
         // Unique structural chapter numbers must remain distinct
         assertEquals("chapter 1", PdfReader.normalizeHeaderKey("Chapter 1").key)
         assertEquals("chapter 2", PdfReader.normalizeHeaderKey("Chapter 2").key)
+        assertEquals("chapter iv", PdfReader.normalizeHeaderKey("Chapter IV").key)
         assertEquals("<PAGE_NUM>", PdfReader.normalizeHeaderKey("Page 42").key)
         assertEquals("<ROMAN_PAGE_NUM>", PdfReader.normalizeHeaderKey("xiv").key)
 
@@ -384,6 +389,40 @@ class PdfImportTest {
     }
 
     @Test
+    fun testRomanNumeralRunningHeadersAreStripped() {
+        val pages = listOf(
+            PdfReader.ExtractedPage(
+                pageIndex = 0,
+                pageHeight = 792f,
+                lines = listOf(
+                    PdfReader.ExtractedLine("iv   Preface", true, true, 38f, 792f, 10f),
+                    PdfReader.ExtractedLine("Fourth front-matter paragraph.", true, true, 88f, 792f, 12f)
+                )
+            ),
+            PdfReader.ExtractedPage(
+                pageIndex = 1,
+                pageHeight = 792f,
+                lines = listOf(
+                    PdfReader.ExtractedLine("Preface   v", true, true, 38f, 792f, 10f),
+                    PdfReader.ExtractedLine("Fifth front-matter paragraph.", true, true, 88f, 792f, 12f)
+                )
+            ),
+            PdfReader.ExtractedPage(
+                pageIndex = 2,
+                pageHeight = 792f,
+                lines = listOf(
+                    PdfReader.ExtractedLine("vi   Preface", true, true, 38f, 792f, 10f),
+                    PdfReader.ExtractedLine("Sixth front-matter paragraph.", true, true, 88f, 792f, 12f)
+                )
+            )
+        )
+
+        val cleaned = PdfReader.removeRunningHeaders(pages)
+        assertTrue(cleaned.all { page -> page.lines.none { it.text.contains("Preface") } })
+        assertEquals("Fourth front-matter paragraph.", cleaned[0].lines.single().text)
+    }
+
+    @Test
     fun testPdfReaderStripsRunningHeadersWhileKeepingHeadingsAndFootnotes() = runBlocking {
         val pdf = createPdfWithRunningHeadersAndFootnotes()
         val imported = PdfReader.parse(pdf)
@@ -425,8 +464,8 @@ class PdfImportTest {
             "\uE000Question: How does this format?\n" +
             "Answer: Each Q&A line stays on its own line.\n\uE001"
 
-        val html = PdfReader.textToHtml("Section One", rawPdfText)
-        assertTrue(html.startsWith("<h1>Section One</h1>\n"))
+        val html = PdfReader.textToHtml(rawPdfText)
+        assertFalse(html.contains("<h1>"), "PdfReader.textToHtml must not inject synthetic <h1> titles:\n$html")
         assertFalse(html.contains("<p>\u00A0</p>"), "Spacer NBSP paragraph should be skipped: $html")
         assertTrue(
             html.contains("the words extend to the right edge of the column and wrap smoothly across hyphenated lines without creating artificial breaks."),
@@ -455,6 +494,7 @@ class PdfImportTest {
         )
         assertFalse(osisSection.contains("</p>\n\n"), "OSIS XML must use single newline between paragraphs:\n$osisSection")
         assertTrue(osisSection.contains("</p>\n<p>"), "OSIS XML should separate paragraphs with single newline:\n$osisSection")
+        assertFalse(osisSection.contains("<title"), "OSIS section should not synthesize <title> when source has none:\n$osisSection")
 
         val tempSwordDir = Files.createTempDirectory("sword_pdf_text_roundtrip").toFile()
         tempSwordDir.deleteOnExit()
@@ -479,14 +519,123 @@ class PdfImportTest {
         val key = manager.getBookKeys(installedBook).first()
         val content = manager.readKeyContent(installedBook, key)
 
-        val expected = "Section One\n\n" +
-            "In the beginning of this long prose paragraph, the words extend to the right edge of the column and wrap smoothly across hyphenated lines without creating artificial breaks.\n\n" +
+        val expected = "In the beginning of this long prose paragraph, the words extend to the right edge of the column and wrap smoothly across hyphenated lines without creating artificial breaks.\n\n" +
             "\tIndented paragraph with\ttab and\r\ncarriage return line ending.\n\n" +
             "  Two-space indented paragraph.\n\tTab-indented second line.\n\n" +
             "Short heading line\n1. First numbered item\n2. Second numbered item\n  Sub-indented detail line\n\n" +
             "Question: How does this format?\nAnswer: Each Q&A line stays on its own line."
 
         assertEquals(expected, content)
+    }
+
+    @Test
+    fun testPdfOutlineAndFallbackTitlesNotInjectedWhenAbsentFromText() = runBlocking {
+        // 1. PDF with outline bookmark titles that do NOT appear anywhere in the page text (plus duplicate bookmark)
+        val outlinePdf = File.createTempFile("test_outline_absent_titles", ".pdf").apply { deleteOnExit() }
+        PDDocument().use { doc ->
+            doc.documentInformation = PDDocumentInformation().apply { title = "Absent Bookmark Titles" }
+            val fontRegular = PDType1Font(Standard14Fonts.FontName.HELVETICA)
+
+            val page1 = PDPage()
+            doc.addPage(page1)
+            PDPageContentStream(doc, page1).use { cs ->
+                cs.beginText()
+                cs.setFont(fontRegular, 12f)
+                cs.newLineAtOffset(50f, 720f)
+                cs.showText("Opening prose paragraph on the first page without any heading text.")
+                cs.endText()
+            }
+
+            val page2 = PDPage()
+            doc.addPage(page2)
+            PDPageContentStream(doc, page2).use { cs ->
+                cs.beginText()
+                cs.setFont(fontRegular, 12f)
+                cs.newLineAtOffset(50f, 720f)
+                cs.showText("Second section body starts directly with narrative text.")
+                cs.endText()
+            }
+
+            val outline = PDDocumentOutline()
+            doc.documentCatalog.documentOutline = outline
+            outline.addLast(PDOutlineItem().apply {
+                title = "Synthetic Bookmark One"
+                destination = PDPageFitWidthDestination().apply { page = page1 }
+            })
+            outline.addLast(PDOutlineItem().apply {
+                title = "Synthetic Bookmark One"
+                destination = PDPageFitWidthDestination().apply { page = page1 }
+            })
+            outline.addLast(PDOutlineItem().apply {
+                title = "Synthetic Bookmark Two"
+                destination = PDPageFitWidthDestination().apply { page = page2 }
+            })
+            doc.save(outlinePdf)
+        }
+
+        val tempDir1 = Files.createTempDirectory("sword_absent_outline_titles").toFile().apply { deleteOnExit() }
+        val manager1 = SwordManager(appDir = tempDir1)
+        val importedBook1 = manager1.importPdf(outlinePdf).getOrThrow()
+        val keys1 = manager1.getBookKeys(importedBook1)
+        assertEquals(listOf("Synthetic Bookmark One", "Synthetic Bookmark Two"), keys1.map { it.name })
+
+        val content1 = manager1.readKeyContent(importedBook1, keys1[0])
+        val content2 = manager1.readKeyContent(importedBook1, keys1[1])
+        assertFalse(content1.contains("Synthetic Bookmark One"), "Section content must not inject absent outline title:\n$content1")
+        assertFalse(content2.contains("Synthetic Bookmark Two"), "Section content must not inject absent outline title:\n$content2")
+        assertEquals("Opening prose paragraph on the first page without any heading text.", content1)
+        assertEquals("Second section body starts directly with narrative text.", content2)
+
+        // 2. PDF without outline or chapter headings (> 50 pages -> "Pages 1–10" fallback titles)
+        val chunkedPdf = File.createTempFile("test_chunked_absent_titles", ".pdf").apply { deleteOnExit() }
+        PDDocument().use { doc ->
+            doc.documentInformation = PDDocumentInformation().apply { title = "Long Unheaded Book" }
+            val fontRegular = PDType1Font(Standard14Fonts.FontName.HELVETICA)
+            for (p in 1..52) {
+                val page = PDPage()
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(fontRegular, 12f)
+                    cs.newLineAtOffset(50f, 720f)
+                    cs.showText("Body sentence belonging to sheet $p.")
+                    cs.endText()
+                }
+            }
+            doc.save(chunkedPdf)
+        }
+
+        val parsedChunked = PdfReader.parse(chunkedPdf)
+        assertEquals("Pages 1–10", parsedChunked.chapters.first().title)
+        assertFalse(parsedChunked.chapters.first().rawContent.contains("<h1>"))
+        assertFalse(parsedChunked.chapters.first().rawContent.contains("Pages 1–10"))
+
+        // 3. PDF without outline or chapter headings (<= 50 pages -> "Page N" fallback titles)
+        val perPagePdf = File.createTempFile("test_per_page_absent_titles", ".pdf").apply { deleteOnExit() }
+        PDDocument().use { doc ->
+            doc.documentInformation = PDDocumentInformation().apply { title = "Short Unheaded Book" }
+            val fontRegular = PDType1Font(Standard14Fonts.FontName.HELVETICA)
+            for (p in 1..3) {
+                val page = PDPage()
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(fontRegular, 12f)
+                    cs.newLineAtOffset(50f, 720f)
+                    cs.showText("Short document paragraph number $p.")
+                    cs.endText()
+                }
+            }
+            doc.save(perPagePdf)
+        }
+
+        val tempDir2 = Files.createTempDirectory("sword_absent_page_titles").toFile().apply { deleteOnExit() }
+        val manager2 = SwordManager(appDir = tempDir2)
+        val importedBook2 = manager2.importPdf(perPagePdf).getOrThrow()
+        val keys2 = manager2.getBookKeys(importedBook2)
+        assertEquals(listOf("Page 1", "Page 2", "Page 3"), keys2.map { it.name })
+        val page1Content = manager2.readKeyContent(importedBook2, keys2[0])
+        assertEquals("Short document paragraph number 1.", page1Content)
     }
 
     @Test

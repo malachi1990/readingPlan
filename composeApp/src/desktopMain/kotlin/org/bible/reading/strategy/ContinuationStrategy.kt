@@ -99,32 +99,39 @@ fun interface ContinuationStrategy {
         fun byBookCollection(
             booksByDay: Map<DayOfWeek, List<Bible>>,
             collectionFallbackOrder: Map<BookCollection, BookCollection>
-        ): ContinuationStrategy = ContinuationStrategy { currentDate, readingsByDay ->
-            val todayBooks = booksByDay[currentDate.dayOfWeek] ?: emptyList()
-            val todayCollection = todayBooks.firstOrNull()?.collection
-                ?: BookCollection.entries.firstOrNull()
-
-            var targetCollection: BookCollection? = collectionFallbackOrder[todayCollection]
-            val visited = mutableSetOf<BookCollection>()
-
-            while (targetCollection != null && !visited.contains(targetCollection)) {
-                visited.add(targetCollection)
-                // Search across days for one that has readings from targetCollection
-                val dayWithTarget = DayOfWeek.entries.firstOrNull { day ->
-                    val pool = readingsByDay[day] ?: emptyList()
-                    pool.any { r ->
-                        val bookEnum = Bible.fromBookName(r.book)
-                        bookEnum?.collection == targetCollection
-                    }
-                }
-                if (dayWithTarget != null) {
-                    return@ContinuationStrategy dayWithTarget
-                }
-                targetCollection = collectionFallbackOrder[targetCollection]
+        ): ContinuationStrategy {
+            val defaultCollection = BookCollection.entries.firstOrNull()
+            val primaryCollectionByDay = DayOfWeek.entries.associateWith { day ->
+                booksByDay[day]?.firstOrNull()?.collection ?: defaultCollection
             }
+            return ContinuationStrategy { currentDate, readingsByDay ->
+                val todayCollection = primaryCollectionByDay[currentDate.dayOfWeek]
 
-            // Fallback: any day that still has readings
-            DayOfWeek.entries.firstOrNull { readingsByDay[it]?.isNotEmpty() == true }
+                var targetCollection: BookCollection? = collectionFallbackOrder[todayCollection]
+                val visited = mutableSetOf<BookCollection>()
+
+                while (targetCollection != null && !visited.contains(targetCollection)) {
+                    visited.add(targetCollection)
+                    // Search across days for one that has readings from targetCollection
+                    val dayWithTarget = DayOfWeek.entries.firstOrNull { day ->
+                        val pool = readingsByDay[day]
+                        if (pool.isNullOrEmpty()) {
+                            false
+                        } else if (Bible.fromBookName(pool[0].book)?.collection == targetCollection) {
+                            true
+                        } else {
+                            pool.any { r -> Bible.fromBookName(r.book)?.collection == targetCollection }
+                        }
+                    }
+                    if (dayWithTarget != null) {
+                        return@ContinuationStrategy dayWithTarget
+                    }
+                    targetCollection = collectionFallbackOrder[targetCollection]
+                }
+
+                // Fallback: any day that still has readings
+                DayOfWeek.entries.firstOrNull { readingsByDay[it]?.isNotEmpty() == true }
+            }
         }
 
         fun fromType(type: ContinuationStrategyType): ContinuationStrategy = when (type) {

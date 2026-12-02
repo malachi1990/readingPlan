@@ -1,15 +1,22 @@
 package org.bible.reading.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.VerticalScrollbar
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.defaultScrollbarStyle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,11 +29,16 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,6 +49,8 @@ import org.bible.reading.jsword.SwordManager
 import org.bible.reading.notes.NotesRepository
 import org.bible.reading.notes.ui.NotesPanel
 import org.bible.reading.audio.player.AudioBiblePlayer
+import org.bible.reading.audio.model.AudioTrack
+import org.bible.reading.audio.service.AudioBibleService
 import org.bible.reading.tts.TtsService
 import org.bible.reading.tts.TtsTextCleaner
 import org.bible.reading.tts.ui.TtsFileUtils
@@ -51,6 +65,7 @@ import kotlin.time.Duration.Companion.milliseconds
 
 private val SAFE_EXPORT_FILENAME_REGEX = Regex("[^a-zA-Z0-9.-]")
 private val QUICK_REF_REGEX = Regex("""^([1-3]?\s*[A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\d+)?(?::(\d+))?""")
+private val WHITESPACE_COLLAPSE_REGEX = Regex("""\s+""")
 
 enum class ModuleCategoryTab(val displayName: String, val category: BookCategory?) {
     ALL("All Modules", null),
@@ -67,7 +82,9 @@ fun FurtherStudyView(
     manager: SwordManager,
     ttsService: TtsService,
     audioPlayer: AudioBiblePlayer,
+    audioService: AudioBibleService? = null,
     sessionState: SessionReadingState? = null,
+    notesRepository: NotesRepository = remember { NotesRepository(manager.appDir) },
     onOpenDownload: () -> Unit,
     onOpenTtsSettings: () -> Unit
 ) {
@@ -122,9 +139,6 @@ fun FurtherStudyView(
 
     // Module info dialog state
     var showModuleInfoDialog by remember { mutableStateOf(false) }
-
-    // Notes repository (disk-backed, shared for the lifetime of the view)
-    val notesRepository = remember { NotesRepository(manager.appDir) }
 
     // Parallel comparison mode state
     var isParallelMode by remember { mutableStateOf(sessionState?.furtherStudyIsParallelMode ?: false) }
@@ -282,6 +296,14 @@ fun FurtherStudyView(
         sessionState?.furtherStudyFontSizeSp = fontSizeSp
     }
 
+    // Listen mode selection (Audio Bible vs Text to Speech) when a Bible module and audio Bible are available
+    var listenMode by remember {
+        mutableStateOf(sessionState?.furtherStudyListenMode ?: BibleChapterListenMode.TEXT_TO_SPEECH)
+    }
+    LaunchedEffect(listenMode) {
+        sessionState?.furtherStudyListenMode = listenMode
+    }
+
     // Copy to clipboard notification
     var copyNotification by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(copyNotification) {
@@ -390,21 +412,67 @@ fun FurtherStudyView(
                     }
 
                     // Category Filter Chips
+                    val showListenModeSelector = isAudioBibleAvailableForModule(selectedModule, audioService) ||
+                        (isParallelMode && isAudioBibleAvailableForModule(secondaryModule, audioService))
+                    val categoryCounts by remember(manager) {
+                        derivedStateOf {
+                            val counts = HashMap<BookCategory, Int>(8)
+                            for (book in manager.installedBooks) {
+                                val cat = book.bookCategory
+                                counts[cat] = (counts[cat] ?: 0) + 1
+                            }
+                            counts
+                        }
+                    }
+                    val totalInstalledCount by remember(manager) {
+                        derivedStateOf { manager.installedBooks.size }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ModuleCategoryTab.entries.forEach { tab ->
-                            val count = when (tab) {
-                                ModuleCategoryTab.ALL -> manager.installedBooks.size
-                                else -> manager.installedBooks.count { it.bookCategory == tab.category }
+                        FlowRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ModuleCategoryTab.entries.forEach { tab ->
+                                val count = when (tab) {
+                                    ModuleCategoryTab.ALL -> totalInstalledCount
+                                    else -> categoryCounts[tab.category] ?: 0
+                                }
+                                FilterChip(
+                                    selected = categoryTab == tab,
+                                    onClick = { categoryTab = tab },
+                                    label = { Text("${tab.displayName} ($count)", fontSize = 12.sp) }
+                                )
                             }
-                            FilterChip(
-                                selected = categoryTab == tab,
-                                onClick = { categoryTab = tab },
-                                label = { Text("${tab.displayName} ($count)", fontSize = 12.sp) }
-                            )
+                        }
+
+                        if (showListenModeSelector) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Listen:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                BibleChapterListenMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = listenMode == mode,
+                                        onClick = { listenMode = mode },
+                                        label = {
+                                            val prefix = if (mode == BibleChapterListenMode.AUDIO_BIBLE) "🎧 " else "🔊 "
+                                            Text("$prefix${mode.displayName}", fontSize = 12.sp)
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -415,10 +483,12 @@ fun FurtherStudyView(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // Primary Module Dropdown
-                        val filteredBooks = remember(manager.installedBooks.size, manager.installedBooks.toList(), categoryTab) {
-                            when (categoryTab) {
-                                ModuleCategoryTab.ALL -> manager.installedBooks.toList()
-                                else -> manager.installedBooks.filter { it.bookCategory == categoryTab.category }
+                        val filteredBooks by remember(manager, categoryTab) {
+                            derivedStateOf {
+                                when (categoryTab) {
+                                    ModuleCategoryTab.ALL -> manager.installedBooks.toList()
+                                    else -> manager.installedBooks.filter { it.bookCategory == categoryTab.category }
+                                }
                             }
                         }
 
@@ -694,24 +764,77 @@ fun FurtherStudyView(
                                             Text("Ch $currentChapter", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                         }
 
-                                        DropdownMenu(
-                                            expanded = chapterMenuExpanded,
-                                            onDismissRequest = { chapterMenuExpanded = false }
-                                        ) {
-                                            currentModuleBook.chapters.forEach { ch ->
-                                                DropdownMenuItem(
-                                                    text = {
-                                                        Text(
-                                                            "Chapter $ch",
-                                                            fontWeight = if (ch == currentChapter) FontWeight.Bold else FontWeight.Normal
+                                        if (chapterMenuExpanded) {
+                                            val density = LocalDensity.current
+                                            val chapterListState = rememberLazyListState()
+                                            LaunchedEffect(chapterMenuExpanded, currentModuleBook, currentChapter) {
+                                                val selectedIdx = currentModuleBook.chapters.indexOf(currentChapter)
+                                                if (selectedIdx >= 0) {
+                                                    chapterListState.scrollToItem((selectedIdx - 2).coerceAtLeast(0))
+                                                }
+                                            }
+                                            Popup(
+                                                alignment = Alignment.TopStart,
+                                                offset = IntOffset(0, with(density) { 38.dp.roundToPx() }),
+                                                onDismissRequest = { chapterMenuExpanded = false },
+                                                properties = PopupProperties(focusable = true)
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = MaterialTheme.colorScheme.surface,
+                                                    tonalElevation = 3.dp,
+                                                    shadowElevation = 8.dp,
+                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                    modifier = Modifier
+                                                        .width(170.dp)
+                                                        .heightIn(max = 360.dp)
+                                                ) {
+                                                    Box {
+                                                        LazyColumn(
+                                                            state = chapterListState,
+                                                            modifier = Modifier.padding(vertical = 4.dp)
+                                                        ) {
+                                                            items(currentModuleBook.chapters, key = { it }) { ch ->
+                                                                val isSelected = ch == currentChapter
+                                                                Row(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .background(
+                                                                            if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                                                            else Color.Transparent
+                                                                        )
+                                                                        .clickable {
+                                                                            currentChapter = ch
+                                                                            selectedVerseFilter = 0
+                                                                            chapterMenuExpanded = false
+                                                                        }
+                                                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    Text(
+                                                                        text = "Chapter $ch",
+                                                                        style = MaterialTheme.typography.bodyMedium,
+                                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                                                        else MaterialTheme.colorScheme.onSurface
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                        VerticalScrollbar(
+                                                            adapter = rememberScrollbarAdapter(chapterListState),
+                                                            modifier = Modifier
+                                                                .align(Alignment.CenterEnd)
+                                                                .fillMaxHeight()
+                                                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                                                            style = defaultScrollbarStyle().copy(
+                                                                thickness = 6.dp,
+                                                                unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                                                hoverColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                                                            )
                                                         )
-                                                    },
-                                                    onClick = {
-                                                        currentChapter = ch
-                                                        selectedVerseFilter = 0
-                                                        chapterMenuExpanded = false
                                                     }
-                                                )
+                                                }
                                             }
                                         }
                                     }
@@ -852,94 +975,196 @@ fun FurtherStudyView(
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                     modifier = Modifier.height(34.dp)
                                 ) {
-                                    Text("$currentKeyName ▼", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text(
+                                        text = "$currentKeyName ▼",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 360.dp)
+                                    )
                                 }
 
-                                DropdownMenu(
-                                    expanded = sectionMenuExpanded,
-                                    onDismissRequest = { sectionMenuExpanded = false }
-                                ) {
-                                    val filteredKeys = remember(genBookKeys, genBookSearchQuery) {
-                                        if (genBookSearchQuery.isBlank()) {
-                                            genBookKeys
-                                        } else {
-                                            genBookKeys.filter { it.name.contains(genBookSearchQuery, ignoreCase = true) }
-                                        }
+                                if (sectionMenuExpanded) {
+                                    val density = LocalDensity.current
+                                    val sectionListState = rememberLazyListState()
+                                    val filteredEntries = remember(genBookKeys, genBookSearchQuery) {
+                                        filterIndexedSections(genBookKeys, genBookSearchQuery) { it.name }
                                     }
                                     val selectFirstFilteredSection = {
-                                        val firstMatch = filteredKeys.firstOrNull()
+                                        val firstMatch = filteredEntries.firstOrNull()
                                         if (firstMatch != null) {
-                                            val idx = genBookKeys.indexOf(firstMatch)
-                                            if (idx >= 0) {
-                                                selectedKeyIndex = idx
-                                                sectionMenuExpanded = false
-                                            }
+                                            selectedKeyIndex = firstMatch.index
+                                            sectionMenuExpanded = false
+                                        }
+                                    }
+                                    LaunchedEffect(sectionMenuExpanded, genBookSearchQuery) {
+                                        if (sectionMenuExpanded && genBookSearchQuery.isBlank() && filteredEntries.isNotEmpty()) {
+                                            val targetIdx = selectedKeyIndex.coerceIn(0, filteredEntries.lastIndex)
+                                            sectionListState.scrollToItem((targetIdx - 3).coerceAtLeast(0))
+                                        } else if (sectionMenuExpanded) {
+                                            sectionListState.scrollToItem(0)
                                         }
                                     }
 
-                                    // Search in dropdown
-                                    OutlinedTextField(
-                                        value = genBookSearchQuery,
-                                        onValueChange = { genBookSearchQuery = it },
-                                        placeholder = { Text("Filter sections...", fontSize = 12.sp) },
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                        keyboardActions = KeyboardActions(
-                                            onGo = { selectFirstFilteredSection() },
-                                            onDone = { selectFirstFilteredSection() }
-                                        ),
-                                        modifier = Modifier
-                                            .width(280.dp)
-                                            .padding(8.dp)
-                                            .onPreviewKeyEvent { keyEvent ->
-                                                if (keyEvent.key == ComposeKey.Enter || keyEvent.key == ComposeKey.NumPadEnter) {
-                                                    if (keyEvent.type == KeyEventType.KeyDown) {
-                                                        selectFirstFilteredSection()
-                                                    }
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            }
-                                    )
-
-                                    filteredKeys.take(80).forEach { k ->
-                                        val idx = genBookKeys.indexOf(k)
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    text = k.name,
-                                                    fontWeight = if (idx == selectedKeyIndex) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            },
-                                            trailingIcon = {
-                                                IconButton(
-                                                    onClick = {
-                                                        val mod = selectedModule
-                                                        if (mod != null) {
-                                                            coroutineScope.launch {
-                                                                val secContent = withContext(Dispatchers.IO) {
-                                                                    manager.readKeyContent(mod, k)
-                                                                }
-                                                                ttsService.queueSection(
-                                                                    title = k.name,
-                                                                    subtitle = mod.name,
-                                                                    content = secContent,
-                                                                    player = audioPlayer
-                                                                )
+                                    Popup(
+                                        alignment = Alignment.TopStart,
+                                        offset = IntOffset(0, with(density) { 38.dp.roundToPx() }),
+                                        onDismissRequest = { sectionMenuExpanded = false },
+                                        properties = PopupProperties(focusable = true)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            tonalElevation = 3.dp,
+                                            shadowElevation = 8.dp,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                            modifier = Modifier
+                                                .width(380.dp)
+                                                .heightIn(max = 460.dp)
+                                        ) {
+                                            Column {
+                                                OutlinedTextField(
+                                                    value = genBookSearchQuery,
+                                                    onValueChange = { genBookSearchQuery = it },
+                                                    placeholder = { Text("Filter sections...", fontSize = 12.sp) },
+                                                    trailingIcon = if (genBookSearchQuery.isNotEmpty()) {
+                                                        {
+                                                            TextButton(
+                                                                onClick = { genBookSearchQuery = "" },
+                                                                contentPadding = PaddingValues(0.dp),
+                                                                modifier = Modifier.size(28.dp)
+                                                            ) {
+                                                                Text("✕", fontSize = 12.sp)
                                                             }
                                                         }
-                                                    },
-                                                    modifier = Modifier.size(24.dp)
-                                                ) {
-                                                    Text("➕", fontSize = 11.sp)
+                                                    } else null,
+                                                    singleLine = true,
+                                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                                    keyboardActions = KeyboardActions(
+                                                        onGo = { selectFirstFilteredSection() },
+                                                        onDone = { selectFirstFilteredSection() }
+                                                    ),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                        .onPreviewKeyEvent { keyEvent ->
+                                                            if (keyEvent.key == ComposeKey.Enter || keyEvent.key == ComposeKey.NumPadEnter) {
+                                                                if (keyEvent.type == KeyEventType.KeyDown) {
+                                                                    selectFirstFilteredSection()
+                                                                }
+                                                                true
+                                                            } else {
+                                                                false
+                                                            }
+                                                        }
+                                                )
+
+                                                val countText = if (genBookSearchQuery.isBlank()) {
+                                                    "${genBookKeys.size} sections"
+                                                } else {
+                                                    "${filteredEntries.size} of ${genBookKeys.size} sections"
                                                 }
-                                            },
-                                            onClick = {
-                                                selectedKeyIndex = idx
-                                                sectionMenuExpanded = false
+                                                Text(
+                                                    text = countText,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                                                )
+                                                HorizontalDivider(
+                                                    thickness = 0.5.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant
+                                                )
+
+                                                if (filteredEntries.isEmpty()) {
+                                                    Text(
+                                                        text = "No matching sections",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.padding(16.dp)
+                                                    )
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .heightIn(max = 360.dp)
+                                                    ) {
+                                                        LazyColumn(
+                                                            state = sectionListState,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(end = 10.dp)
+                                                        ) {
+                                                            items(
+                                                                items = filteredEntries,
+                                                                key = { it.index }
+                                                            ) { entry ->
+                                                                val isSelected = entry.index == selectedKeyIndex
+                                                                Row(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .background(
+                                                                            if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                                                            else Color.Transparent
+                                                                        )
+                                                                        .clickable {
+                                                                            selectedKeyIndex = entry.index
+                                                                            sectionMenuExpanded = false
+                                                                        }
+                                                                        .padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically,
+                                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                                ) {
+                                                                    Text(
+                                                                        text = entry.value.name,
+                                                                        style = MaterialTheme.typography.bodySmall,
+                                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                                                        else MaterialTheme.colorScheme.onSurface,
+                                                                        maxLines = 2,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                        modifier = Modifier.weight(1f)
+                                                                    )
+                                                                    IconButton(
+                                                                        onClick = {
+                                                                            val mod = selectedModule
+                                                                            if (mod != null) {
+                                                                                coroutineScope.launch {
+                                                                                    val secContent = withContext(Dispatchers.IO) {
+                                                                                        manager.readKeyContent(mod, entry.value)
+                                                                                    }
+                                                                                    ttsService.queueSection(
+                                                                                        title = entry.value.name,
+                                                                                        subtitle = mod.name,
+                                                                                        content = secContent,
+                                                                                        player = audioPlayer
+                                                                                    )
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        modifier = Modifier.size(24.dp)
+                                                                    ) {
+                                                                        Text("➕", fontSize = 11.sp)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        VerticalScrollbar(
+                                                            adapter = rememberScrollbarAdapter(sectionListState),
+                                                            modifier = Modifier
+                                                                .align(Alignment.CenterEnd)
+                                                                .fillMaxHeight()
+                                                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                                                            style = defaultScrollbarStyle().copy(
+                                                                thickness = 6.dp,
+                                                                unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                                                hoverColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                                                            )
+                                                        )
+                                                    }
+                                                }
                                             }
-                                        )
+                                        }
                                     }
                                 }
                             }
@@ -964,7 +1189,9 @@ fun FurtherStudyView(
                                         val mod = selectedModule
                                         if (mod != null) {
                                             coroutineScope.launch {
-                                                val nextKeys = genBookKeys.drop(selectedKeyIndex).take(5)
+                                                val start = selectedKeyIndex.coerceIn(0, genBookKeys.size)
+                                                val end = (start + 5).coerceAtMost(genBookKeys.size)
+                                                val nextKeys = genBookKeys.subList(start, end)
                                                 nextKeys.forEach { k ->
                                                     val secContent = withContext(Dispatchers.IO) {
                                                         manager.readKeyContent(mod, k)
@@ -1135,14 +1362,21 @@ fun FurtherStudyView(
                             )
                         }
                     } else {
-                        val primaryPassageState by produceState<ChapterPassage?>(
-                            initialValue = currentModuleBook?.let { mb ->
+                        val cachedPrimaryPassage = remember(selectedModule, currentModuleBook, currentChapter) {
+                            currentModuleBook?.let { mb ->
                                 manager.getCachedChapter(Reading(mb.displayName, currentChapter), selectedModule)
-                            },
+                            }
+                        }
+                        val primaryPassageState by produceState<ChapterPassage?>(
+                            initialValue = cachedPrimaryPassage,
                             key1 = selectedModule,
                             key2 = currentModuleBook,
                             key3 = currentChapter
                         ) {
+                            if (cachedPrimaryPassage != null) {
+                                value = cachedPrimaryPassage
+                                return@produceState
+                            }
                             value = if (currentModuleBook != null) {
                                 withContext(Dispatchers.IO) {
                                     manager.readChapter(currentModuleBook, currentChapter, selectedModule)
@@ -1152,14 +1386,21 @@ fun FurtherStudyView(
                             }
                         }
 
-                        val secondaryPassageState by produceState<ChapterPassage?>(
-                            initialValue = if (isParallelMode && secondaryModule != null && currentModuleBook != null) {
+                        val cachedSecondaryPassage = remember(isParallelMode, secondaryModule, currentModuleBook, currentChapter) {
+                            if (isParallelMode && secondaryModule != null && currentModuleBook != null) {
                                 manager.getCachedChapter(Reading(currentModuleBook.displayName, currentChapter), secondaryModule)
-                            } else null,
+                            } else null
+                        }
+                        val secondaryPassageState by produceState<ChapterPassage?>(
+                            initialValue = cachedSecondaryPassage,
                             key1 = isParallelMode,
                             key2 = secondaryModule,
                             key3 = Triple(selectedModule, currentModuleBook, currentChapter)
                         ) {
+                            if (cachedSecondaryPassage != null) {
+                                value = cachedSecondaryPassage
+                                return@produceState
+                            }
                             value = if (isParallelMode && secondaryModule != null && currentModuleBook != null) {
                                 withContext(Dispatchers.IO) {
                                     manager.readChapter(currentModuleBook, currentChapter, secondaryModule)
@@ -1185,132 +1426,44 @@ fun FurtherStudyView(
                                 horizontalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
                                 // Left Column: Primary Module
-                                val primaryTrackTitle = "${primaryPassage.bookName} ${primaryPassage.chapterNumber} (${selectedModule!!.initials})"
-                                val isPrimaryReading = audioPlayer.isTrackActive(primaryTrackTitle)
-                                val isPrimarySynthesizing = ttsService.isSynthesizing && ttsService.currentReadingTitle == primaryTrackTitle
-                                val isPrimaryQueued = audioPlayer.isTrackQueued(primaryTrackTitle)
-
-                                Card(
+                                StudyPassageCard(
+                                    passage = primaryPassage,
+                                    book = selectedModule!!,
+                                    pane = "primary",
+                                    currentModuleBook = currentModuleBook,
+                                    currentChapter = currentChapter,
+                                    selectedVerseFilter = selectedVerseFilter,
+                                    fontSizeSp = fontSizeSp,
+                                    sessionState = sessionState,
+                                    ttsService = ttsService,
+                                    audioPlayer = audioPlayer,
+                                    audioService = audioService,
+                                    listenMode = listenMode,
+                                    onNotify = { copyNotification = it },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .fillMaxHeight(),
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                                ) {
-                                    PassageCardContent(
-                                        passage = primaryPassage,
-                                        book = selectedModule!!,
-                                        sectionKey = sessionState?.verseSectionKey(
-                                            pane = "primary",
-                                            moduleInitials = selectedModule!!.initials,
-                                            bookOsis = currentModuleBook?.bibleBook?.osis ?: primaryPassage.bookName,
-                                            chapter = currentChapter,
-                                            verseFilter = selectedVerseFilter
-                                        ) ?: "verse|primary|${selectedModule!!.initials}|${primaryPassage.bookName}|$currentChapter|$selectedVerseFilter",
-                                        sessionState = sessionState,
-                                        fontSizeSp = fontSizeSp,
-                                        selectedVerseFilter = selectedVerseFilter,
-                                        isReading = isPrimaryReading,
-                                        isSynthesizing = isPrimarySynthesizing,
-                                        isQueued = isPrimaryQueued,
-                                        ttsService = ttsService,
-                                        audioPlayer = audioPlayer,
-                                        onReadPassage = {
-                                            ttsService.readPassage(primaryPassage, selectedModule!!, audioPlayer)
-                                        },
-                                        onQueuePassage = {
-                                            ttsService.queuePassage(primaryPassage, selectedModule!!, audioPlayer)
-                                        },
-                                        onSavePassageAudio = {
-                                            val safeName = "${primaryPassage.bookName}_${primaryPassage.chapterNumber}_${selectedModule!!.initials}"
-                                            TtsFileUtils.openSaveAudioFileDialog(defaultFilename = safeName) { destFile ->
-                                                coroutineScope.launch {
-                                                    val speechText = TtsTextCleaner.formatPassageForSpeech(
-                                                        primaryPassage.bookName,
-                                                        primaryPassage.chapterNumber,
-                                                        primaryPassage.fullText
-                                                    )
-                                                    ttsService.synthesizeToFile(speechText, primaryTrackTitle, destFile)
-                                                }
-                                            }
-                                        },
-                                        onReadVerse = { vNum, vText ->
-                                            ttsService.readVerse(
-                                                reference = "${primaryPassage.bookName} ${primaryPassage.chapterNumber}:$vNum",
-                                                verseText = vText,
-                                                bookInitials = selectedModule!!.initials,
-                                                player = audioPlayer
-                                            )
-                                        },
-                                        onCopy = {
-                                            copyTextToClipboard(primaryPassage.fullText)
-                                            copyNotification = "Copied ${primaryPassage.bookName} ${primaryPassage.chapterNumber} to clipboard!"
-                                        }
-                                    )
-                                }
+                                        .fillMaxHeight()
+                                )
 
                                 // Centre Column: Secondary Module
-                                val secondaryTrackTitle = "${secondaryPassage.bookName} ${secondaryPassage.chapterNumber} (${secondaryModule!!.initials})"
-                                val isSecondaryReading = audioPlayer.isTrackActive(secondaryTrackTitle)
-                                val isSecondarySynthesizing = ttsService.isSynthesizing && ttsService.currentReadingTitle == secondaryTrackTitle
-                                val isSecondaryQueued = audioPlayer.isTrackQueued(secondaryTrackTitle)
-
-                                Card(
+                                StudyPassageCard(
+                                    passage = secondaryPassage,
+                                    book = secondaryModule!!,
+                                    pane = "secondary",
+                                    currentModuleBook = currentModuleBook,
+                                    currentChapter = currentChapter,
+                                    selectedVerseFilter = selectedVerseFilter,
+                                    fontSizeSp = fontSizeSp,
+                                    sessionState = sessionState,
+                                    ttsService = ttsService,
+                                    audioPlayer = audioPlayer,
+                                    audioService = audioService,
+                                    listenMode = listenMode,
+                                    onNotify = { copyNotification = it },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .fillMaxHeight(),
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                                ) {
-                                    PassageCardContent(
-                                        passage = secondaryPassage,
-                                        book = secondaryModule!!,
-                                        sectionKey = sessionState?.verseSectionKey(
-                                            pane = "secondary",
-                                            moduleInitials = secondaryModule!!.initials,
-                                            bookOsis = currentModuleBook?.bibleBook?.osis ?: secondaryPassage.bookName,
-                                            chapter = currentChapter,
-                                            verseFilter = selectedVerseFilter
-                                        ) ?: "verse|secondary|${secondaryModule!!.initials}|${secondaryPassage.bookName}|$currentChapter|$selectedVerseFilter",
-                                        sessionState = sessionState,
-                                        fontSizeSp = fontSizeSp,
-                                        selectedVerseFilter = selectedVerseFilter,
-                                        isReading = isSecondaryReading,
-                                        isSynthesizing = isSecondarySynthesizing,
-                                        isQueued = isSecondaryQueued,
-                                        ttsService = ttsService,
-                                        audioPlayer = audioPlayer,
-                                        onReadPassage = {
-                                            ttsService.readPassage(secondaryPassage, secondaryModule!!, audioPlayer)
-                                        },
-                                        onQueuePassage = {
-                                            ttsService.queuePassage(secondaryPassage, secondaryModule!!, audioPlayer)
-                                        },
-                                        onSavePassageAudio = {
-                                            val safeName = "${secondaryPassage.bookName}_${secondaryPassage.chapterNumber}_${secondaryModule!!.initials}"
-                                            TtsFileUtils.openSaveAudioFileDialog(defaultFilename = safeName) { destFile ->
-                                                coroutineScope.launch {
-                                                    val speechText = TtsTextCleaner.formatPassageForSpeech(
-                                                        secondaryPassage.bookName,
-                                                        secondaryPassage.chapterNumber,
-                                                        secondaryPassage.fullText
-                                                    )
-                                                    ttsService.synthesizeToFile(speechText, secondaryTrackTitle, destFile)
-                                                }
-                                            }
-                                        },
-                                        onReadVerse = { vNum, vText ->
-                                            ttsService.readVerse(
-                                                reference = "${secondaryPassage.bookName} ${secondaryPassage.chapterNumber}:$vNum",
-                                                verseText = vText,
-                                                bookInitials = secondaryModule!!.initials,
-                                                player = audioPlayer
-                                            )
-                                        },
-                                        onCopy = {
-                                            copyTextToClipboard(secondaryPassage.fullText)
-                                            copyNotification = "Copied ${secondaryPassage.bookName} ${secondaryPassage.chapterNumber}  to clipboard!"
-                                        }
-                                    )
-                                }
+                                        .fillMaxHeight()
+                                )
 
                                 // Right Column: Notes (if enabled)
                                 if (isNotesMode && selectedModule != null) {
@@ -1332,68 +1485,24 @@ fun FurtherStudyView(
                                     .padding(16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
-                                val primaryTrackTitle = "${primaryPassage.bookName} ${primaryPassage.chapterNumber} (${selectedModule!!.initials})"
-                                val isPrimaryReading = audioPlayer.isTrackActive(primaryTrackTitle)
-                                val isPrimarySynthesizing = ttsService.isSynthesizing && ttsService.currentReadingTitle == primaryTrackTitle
-                                val isPrimaryQueued = audioPlayer.isTrackQueued(primaryTrackTitle)
-
-                                Card(
+                                StudyPassageCard(
+                                    passage = primaryPassage,
+                                    book = selectedModule!!,
+                                    pane = "primary",
+                                    currentModuleBook = currentModuleBook,
+                                    currentChapter = currentChapter,
+                                    selectedVerseFilter = selectedVerseFilter,
+                                    fontSizeSp = fontSizeSp,
+                                    sessionState = sessionState,
+                                    ttsService = ttsService,
+                                    audioPlayer = audioPlayer,
+                                    audioService = audioService,
+                                    listenMode = listenMode,
+                                    onNotify = { copyNotification = it },
                                     modifier = Modifier
                                         .weight(1f)
-                                        .fillMaxHeight(),
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                                ) {
-                                    PassageCardContent(
-                                        passage = primaryPassage,
-                                        book = selectedModule!!,
-                                        sectionKey = sessionState?.verseSectionKey(
-                                            pane = "primary",
-                                            moduleInitials = selectedModule!!.initials,
-                                            bookOsis = currentModuleBook?.bibleBook?.osis ?: primaryPassage.bookName,
-                                            chapter = currentChapter,
-                                            verseFilter = selectedVerseFilter
-                                        ) ?: "verse|primary|${selectedModule!!.initials}|${primaryPassage.bookName}|$currentChapter|$selectedVerseFilter",
-                                        sessionState = sessionState,
-                                        fontSizeSp = fontSizeSp,
-                                        selectedVerseFilter = selectedVerseFilter,
-                                        isReading = isPrimaryReading,
-                                        isSynthesizing = isPrimarySynthesizing,
-                                        isQueued = isPrimaryQueued,
-                                        ttsService = ttsService,
-                                        audioPlayer = audioPlayer,
-                                        onReadPassage = {
-                                            ttsService.readPassage(primaryPassage, selectedModule!!, audioPlayer)
-                                        },
-                                        onQueuePassage = {
-                                            ttsService.queuePassage(primaryPassage, selectedModule!!, audioPlayer)
-                                        },
-                                        onSavePassageAudio = {
-                                            val safeName = "${primaryPassage.bookName}_${primaryPassage.chapterNumber}_${selectedModule!!.initials}"
-                                            TtsFileUtils.openSaveAudioFileDialog(defaultFilename = safeName) { destFile ->
-                                                coroutineScope.launch {
-                                                    val speechText = TtsTextCleaner.formatPassageForSpeech(
-                                                        primaryPassage.bookName,
-                                                        primaryPassage.chapterNumber,
-                                                        primaryPassage.fullText
-                                                    )
-                                                    ttsService.synthesizeToFile(speechText, primaryTrackTitle, destFile)
-                                                }
-                                            }
-                                        },
-                                        onReadVerse = { vNum, vText ->
-                                            ttsService.readVerse(
-                                                reference = "${primaryPassage.bookName} ${primaryPassage.chapterNumber}:$vNum",
-                                                verseText = vText,
-                                                bookInitials = selectedModule!!.initials,
-                                                player = audioPlayer
-                                            )
-                                        },
-                                        onCopy = {
-                                            copyTextToClipboard(primaryPassage.fullText)
-                                            copyNotification = "Copied ${primaryPassage.bookName} ${primaryPassage.chapterNumber} to clipboard!"
-                                        }
-                                    )
-                                }
+                                        .fillMaxHeight()
+                                )
 
                                 // Notes column (if enabled)
                                 if (isNotesMode && selectedModule != null) {
@@ -1413,23 +1522,38 @@ fun FurtherStudyView(
                     // General Book / Dictionary Reading Surface
                     val activeKey = genBookKeys.getOrNull(selectedKeyIndex)
                     val hasActiveKeyContent = selectedModule != null && activeKey != null
+                    val cachedKeyContentPair = remember(selectedModule, activeKey, isLoadingGenBookKeys) {
+                        if (isLoadingGenBookKeys) {
+                            null
+                        } else {
+                            manager.getCachedKeyContent(selectedModule, activeKey)?.let { cached ->
+                                cached to stripDuplicateLeadingTitleParagraph(
+                                    TtsTextCleaner.splitIntoParagraphs(cached),
+                                    activeKey?.name
+                                )
+                            }
+                        }
+                    }
                     val keyContentPairState by produceState<Pair<String, List<String>>?>(
-                        initialValue = manager.getCachedKeyContent(selectedModule, activeKey)?.let { cached ->
-                            cached to TtsTextCleaner.splitIntoParagraphs(cached)
-                        },
+                        initialValue = cachedKeyContentPair,
                         key1 = selectedModule,
                         key2 = activeKey,
                         key3 = isLoadingGenBookKeys
                     ) {
                         if (isLoadingGenBookKeys) {
                             value = null
+                        } else if (cachedKeyContentPair != null) {
+                            value = cachedKeyContentPair
                         } else if (selectedModule != null && activeKey != null) {
                             val mod = selectedModule!!
                             val loaded = withContext(Dispatchers.IO) {
                                 manager.readKeyContent(mod, activeKey)
                             }
                             val split = withContext(Dispatchers.Default) {
-                                TtsTextCleaner.splitIntoParagraphs(loaded)
+                                stripDuplicateLeadingTitleParagraph(
+                                    TtsTextCleaner.splitIntoParagraphs(loaded),
+                                    activeKey.name
+                                )
                             }
                             value = loaded to split
                         } else {
@@ -1542,11 +1666,13 @@ fun FurtherStudyView(
                                                 val safeName = sectionTitle.replace(SAFE_EXPORT_FILENAME_REGEX, "_")
                                                 TtsFileUtils.openSaveAudioFileDialog(defaultFilename = safeName) { destFile ->
                                                     coroutineScope.launch {
-                                                        val speechText = TtsTextCleaner.formatSectionForSpeech(
-                                                            title = activeKey?.name ?: "Section",
-                                                            subtitle = selectedModule?.name ?: "",
-                                                            text = keyContent
-                                                        )
+                                                        val speechText = withContext(Dispatchers.Default) {
+                                                            TtsTextCleaner.formatSectionForSpeech(
+                                                                title = activeKey?.name ?: "Section",
+                                                                subtitle = selectedModule?.name ?: "",
+                                                                text = keyContent
+                                                            )
+                                                        }
                                                         ttsService.synthesizeToFile(speechText, sectionTitle, destFile)
                                                     }
                                                 }
@@ -1559,7 +1685,7 @@ fun FurtherStudyView(
 
                                         OutlinedButton(
                                             onClick = {
-                                                copyTextToClipboard(keyContent)
+                                                copyTextToClipboard(paragraphs.joinToString("\n\n").ifBlank { keyContent })
                                                 copyNotification = "Copied ${activeKey?.name} to clipboard!"
                                             },
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -1605,13 +1731,14 @@ fun FurtherStudyView(
                                         onSavePosition = { idx, off -> sessionState?.saveSectionLazyScroll("$genBookSectionKey|paras", idx, off) }
                                     )
 
-                                    LazyColumn(
-                                        state = paragraphListState,
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentPadding = PaddingValues(bottom = 32.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        itemsIndexed(paragraphs) { index, paragraph ->
+                                    SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                                        LazyColumn(
+                                            state = paragraphListState,
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentPadding = PaddingValues(bottom = 32.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            itemsIndexed(paragraphs, key = { index, _ -> index }) { index, paragraph ->
                                             val trackTitle = ttsService.buildParagraphTrackTitle(
                                                 sectionTitle = sectionTitle,
                                                 subtitle = moduleSubtitle,
@@ -1642,6 +1769,7 @@ fun FurtherStudyView(
                                                     )
                                                 }
                                             )
+                                        }
                                         }
                                     }
                                 }
@@ -1687,12 +1815,20 @@ private fun ParagraphTtsRow(
     onQueueParagraph: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isSynthesizing = ttsService.isSynthesizing && ttsService.currentReadingTitle == trackTitle
-    val isActive = audioPlayer.isTrackActive(trackTitle)
-    val isActivelyPlaying = audioPlayer.isActivelyPlaying(trackTitle)
-    val isQueued = audioPlayer.isTrackQueued(trackTitle)
+    val isSynthesizing by remember(trackTitle, ttsService) {
+        derivedStateOf { ttsService.isSynthesizing && ttsService.currentReadingTitle == trackTitle }
+    }
+    val isActive by remember(trackTitle, audioPlayer) {
+        derivedStateOf { audioPlayer.isTrackActive(trackTitle) }
+    }
+    val isActivelyPlaying by remember(trackTitle, audioPlayer) {
+        derivedStateOf { audioPlayer.isActivelyPlaying(trackTitle) }
+    }
+    val isQueued by remember(trackTitle, audioPlayer) {
+        derivedStateOf { audioPlayer.isTrackQueued(trackTitle) }
+    }
     val isSpeakable = remember(paragraphText) {
-        TtsTextCleaner.cleanForSpeech(paragraphText).any { it.isLetterOrDigit() }
+        TtsTextCleaner.hasSpeakableText(paragraphText)
     }
 
     Surface(
@@ -1712,16 +1848,15 @@ private fun ParagraphTtsRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(modifier = Modifier.weight(1f)) {
-                SelectionContainer {
-                    Text(
-                        text = paragraphText,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp + 8).sp
-                    )
-                }
+                Text(
+                    text = paragraphText,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = (fontSizeSp + 8).sp
+                )
             }
 
             if (isSpeakable) {
+                DisableSelection {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -1758,8 +1893,146 @@ private fun ParagraphTtsRow(
                         )
                     }
                 }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun StudyPassageCard(
+    passage: ChapterPassage,
+    book: Book,
+    pane: String,
+    currentModuleBook: ModuleBook?,
+    currentChapter: Int,
+    selectedVerseFilter: Int,
+    fontSizeSp: Int,
+    sessionState: SessionReadingState?,
+    ttsService: TtsService,
+    audioPlayer: AudioBiblePlayer,
+    audioService: AudioBibleService?,
+    listenMode: BibleChapterListenMode,
+    onNotify: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val coroutineScope = rememberCoroutineScope()
+    val useAudioBible = shouldUseAudioBibleForBook(book, audioService, listenMode)
+    val audioTrack = remember(
+        useAudioBible,
+        audioService,
+        passage.bookName,
+        passage.chapterNumber,
+        currentModuleBook,
+        audioService?.totalChaptersMatched
+    ) {
+        if (useAudioBible) {
+            findAudioTrackForPassage(audioService, passage, currentModuleBook)
+        } else {
+            null
+        }
+    }
+    val ttsTrackTitle = "${passage.bookName} ${passage.chapterNumber} (${book.initials})"
+    val isReading = if (useAudioBible) {
+        audioTrack != null && audioPlayer.isActivelyPlaying(audioTrack.title)
+    } else {
+        audioPlayer.isTrackActive(ttsTrackTitle)
+    }
+    val isSynthesizing = !useAudioBible && ttsService.isSynthesizing && ttsService.currentReadingTitle == ttsTrackTitle
+    val isQueued = if (useAudioBible) {
+        audioTrack != null && audioPlayer.isTrackQueued(audioTrack.title)
+    } else {
+        audioPlayer.isTrackQueued(ttsTrackTitle)
+    }
+
+    Card(
+        modifier = modifier,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        PassageCardContent(
+            passage = passage,
+            book = book,
+            sectionKey = sessionState?.verseSectionKey(
+                pane = pane,
+                moduleInitials = book.initials,
+                bookOsis = currentModuleBook?.bibleBook?.osis ?: passage.bookName,
+                chapter = currentChapter,
+                verseFilter = selectedVerseFilter
+            ) ?: "verse|$pane|${book.initials}|${passage.bookName}|$currentChapter|$selectedVerseFilter",
+            sessionState = sessionState,
+            fontSizeSp = fontSizeSp,
+            selectedVerseFilter = selectedVerseFilter,
+            isReading = isReading,
+            isSynthesizing = isSynthesizing,
+            isQueued = isQueued,
+            showVerseTtsButtons = !useAudioBible,
+            ttsService = ttsService,
+            audioPlayer = audioPlayer,
+            onReadPassage = {
+                if (useAudioBible) {
+                    if (audioTrack == null) {
+                        onNotify("No audio Bible file found for ${passage.bookName} ${passage.chapterNumber}.")
+                    } else if (audioPlayer.isActivelyPlaying(audioTrack.title)) {
+                        audioPlayer.stop()
+                    } else {
+                        if (audioPlayer.isPaused && audioPlayer.currentTrack?.title == audioTrack.title && !ttsService.isSynthesizing) {
+                            audioPlayer.resume()
+                        } else {
+                            if (ttsService.isSynthesizing) {
+                                ttsService.stopReading(audioPlayer)
+                            }
+                            audioPlayer.playTrack(audioTrack)
+                        }
+                    }
+                } else {
+                    ttsService.readPassage(passage, book, audioPlayer)
+                }
+            },
+            onQueuePassage = if (useAudioBible) {
+                if (audioTrack != null) {
+                    {
+                        if (!audioPlayer.isTrackQueued(audioTrack.title)) {
+                            audioPlayer.enqueueTrack(audioTrack)
+                        }
+                    }
+                } else {
+                    null
+                }
+            } else {
+                { ttsService.queuePassage(passage, book, audioPlayer) }
+            },
+            onSavePassageAudio = if (useAudioBible) {
+                null
+            } else {
+                {
+                    val safeName = "${passage.bookName}_${passage.chapterNumber}_${book.initials}"
+                    TtsFileUtils.openSaveAudioFileDialog(defaultFilename = safeName) { destFile ->
+                        coroutineScope.launch {
+                            val speechText = withContext(Dispatchers.Default) {
+                                TtsTextCleaner.formatPassageForSpeech(
+                                    passage.bookName,
+                                    passage.chapterNumber,
+                                    passage.fullText
+                                )
+                            }
+                            ttsService.synthesizeToFile(speechText, ttsTrackTitle, destFile)
+                        }
+                    }
+                }
+            },
+            onReadVerse = { vNum, vText ->
+                ttsService.readVerse(
+                    reference = "${passage.bookName} ${passage.chapterNumber}:$vNum",
+                    verseText = vText,
+                    bookInitials = book.initials,
+                    player = audioPlayer
+                )
+            },
+            onCopy = {
+                copyTextToClipboard(passage.fullText)
+                onNotify("Copied ${passage.bookName} ${passage.chapterNumber} to clipboard!")
+            }
+        )
     }
 }
 
@@ -1774,6 +2047,7 @@ private fun PassageCardContent(
     isReading: Boolean = false,
     isSynthesizing: Boolean = false,
     isQueued: Boolean = false,
+    showVerseTtsButtons: Boolean = true,
     ttsService: TtsService? = null,
     audioPlayer: AudioBiblePlayer? = null,
     onReadPassage: () -> Unit = {},
@@ -1899,13 +2173,14 @@ private fun PassageCardContent(
                     initialPosition = { sessionState?.getSectionScrollPosition("$sectionKey|paras") ?: SessionScrollPosition() },
                     onSavePosition = { idx, off -> sessionState?.saveSectionLazyScroll("$sectionKey|paras", idx, off) }
                 )
-                LazyColumn(
-                    state = paragraphListState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    itemsIndexed(fullTextParagraphs) { index, paragraph ->
+                SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = paragraphListState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        itemsIndexed(fullTextParagraphs, key = { index, _ -> index }) { index, paragraph ->
                         val trackTitle = ttsService.buildParagraphTrackTitle(
                             sectionTitle = sectionTitle,
                             subtitle = book.name,
@@ -1936,6 +2211,7 @@ private fun PassageCardContent(
                                 )
                             }
                         )
+                    }
                     }
                 }
             } else {
@@ -1976,7 +2252,7 @@ private fun PassageCardContent(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(displayedVerses) { verse ->
+                itemsIndexed(displayedVerses, key = { idx, verse -> "${verse.verseNumber}_$idx" }) { _, verse ->
                     val verseParagraphs = remember(verse.text, book.bookCategory) {
                         if (book.bookCategory != BookCategory.BIBLE) {
                             TtsTextCleaner.splitIntoParagraphs(verse.text)
@@ -2009,10 +2285,10 @@ private fun PassageCardContent(
                                 Spacer(Modifier.width(36.dp))
                             }
 
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                 verseParagraphs.forEachIndexed { idx, paragraph ->
                                     val trackTitle = ttsService.buildParagraphTrackTitle(
                                         sectionTitle = entryTitle,
@@ -2046,6 +2322,7 @@ private fun PassageCardContent(
                                     )
                                 }
                             }
+                            }
                         }
                     } else {
                         Row(
@@ -2073,11 +2350,13 @@ private fun PassageCardContent(
                                 modifier = Modifier.weight(1f)
                             )
 
-                            IconButton(
-                                onClick = { onReadVerse(verse.verseNumber, verse.text) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Text("🔊", fontSize = 12.sp)
+                            if (showVerseTtsButtons) {
+                                IconButton(
+                                    onClick = { onReadVerse(verse.verseNumber, verse.text) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Text("🔊", fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -2180,6 +2459,20 @@ private fun copyTextToClipboard(text: String) {
     } catch (_: Exception) {}
 }
 
+internal fun stripDuplicateLeadingTitleParagraph(
+    paragraphs: List<String>,
+    sectionTitle: String?
+): List<String> {
+    if (paragraphs.size <= 1 || sectionTitle.isNullOrBlank()) return paragraphs
+    val normalizedTitle = WHITESPACE_COLLAPSE_REGEX.replace(sectionTitle.trim(), " ")
+    val normalizedFirst = WHITESPACE_COLLAPSE_REGEX.replace(paragraphs.first().trim(), " ")
+    return if (normalizedFirst.equals(normalizedTitle, ignoreCase = true)) {
+        paragraphs.drop(1)
+    } else {
+        paragraphs
+    }
+}
+
 /**
  * Parses a quick-reference string (e.g. "Rom 8:28", "John 3", "Ps 23:1") against
  * the given list of [ModuleBook]s sourced from the active module's versification.
@@ -2214,4 +2507,54 @@ internal fun parseQuickReference(input: String, moduleBooks: List<ModuleBook>): 
     val verse = verseStr?.toIntOrNull() ?: 0
 
     return Triple(bookIndex, chapter, verse)
+}
+
+internal fun <T> filterIndexedSections(
+    sections: List<T>,
+    query: String,
+    nameSelector: (T) -> String
+): List<IndexedValue<T>> {
+    val trimmedQuery = query.trim()
+    if (trimmedQuery.isEmpty()) {
+        return sections.withIndex().toList()
+    }
+    return sections.withIndex().filter { (_, section) ->
+        nameSelector(section).contains(trimmedQuery, ignoreCase = true)
+    }
+}
+
+internal fun isAudioBibleAvailableForModule(
+    book: Book?,
+    audioService: AudioBibleService?
+): Boolean {
+    return book?.bookCategory == BookCategory.BIBLE && audioService?.isConfigured == true
+}
+
+internal fun shouldUseAudioBibleForBook(
+    book: Book?,
+    audioService: AudioBibleService?,
+    selectedMode: BibleChapterListenMode
+): Boolean {
+    return isAudioBibleAvailableForModule(book, audioService) &&
+        selectedMode == BibleChapterListenMode.AUDIO_BIBLE
+}
+
+internal fun findAudioTrackForPassage(
+    audioService: AudioBibleService?,
+    passage: ChapterPassage,
+    moduleBook: ModuleBook?
+): AudioTrack? {
+    if (audioService == null || passage.chapterNumber <= 0) return null
+    if (passage.bookName.isNotBlank()) {
+        audioService.findTrackForReading(Reading(passage.bookName, passage.chapterNumber))?.let { return it }
+    }
+    val osis = moduleBook?.bibleBook?.osis
+    if (!osis.isNullOrBlank()) {
+        audioService.findTrackForReading(Reading(osis, passage.chapterNumber))?.let { return it }
+    }
+    val displayName = moduleBook?.displayName
+    if (!displayName.isNullOrBlank()) {
+        audioService.findTrackForReading(Reading(displayName, passage.chapterNumber))?.let { return it }
+    }
+    return null
 }

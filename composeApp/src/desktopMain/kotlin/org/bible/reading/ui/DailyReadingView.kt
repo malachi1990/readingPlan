@@ -2,7 +2,7 @@ package org.bible.reading.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,6 +20,8 @@ import org.bible.reading.jsword.SwordManager
 import org.bible.reading.audio.service.AudioBibleService
 import java.time.format.DateTimeFormatter
 
+private val DAILY_READING_DATE_FORMATTER = DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy")
+
 @Composable
 fun DailyReadingView(
     dailyReading: DailyReading,
@@ -32,7 +34,12 @@ fun DailyReadingView(
     onPreviousDay: (() -> Unit)? = null,
     onNextDay: (() -> Unit)? = null
 ) {
-    val dateFormatter = DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy")
+    val formattedDate = remember(dailyReading.date) {
+        dailyReading.date.format(DAILY_READING_DATE_FORMATTER)
+    }
+    val readingSummary = remember(dailyReading) {
+        dailyReading.reading.joinToString(", ") { "${it.book} ${it.chapterNumber}" }
+    }
     var selectedReadingIndex by remember(dailyReading) {
         val savedIdx = sessionState?.getDailySelectedIndex(dailyReading.date) ?: -1
         val normalizedIdx = if (savedIdx in dailyReading.reading.indices) savedIdx else -1
@@ -52,15 +59,20 @@ fun DailyReadingView(
         }
     }
 
+    val cachedPassages = remember(chaptersToDisplay, manager.selectedBible) {
+        val bible = manager.selectedBible
+        val cached = chaptersToDisplay.map { reading -> manager.getCachedChapter(reading, bible) }
+        if (cached.all { it != null }) cached.filterNotNull() else null
+    }
     val passagesState by produceState<List<ChapterPassage>?>(
-        initialValue = if (manager.areChaptersCached(chaptersToDisplay, manager.selectedBible)) {
-            chaptersToDisplay.map { reading -> manager.readChapter(reading, manager.selectedBible) }
-        } else {
-            null
-        },
+        initialValue = cachedPassages,
         key1 = chaptersToDisplay,
         key2 = manager.selectedBible
     ) {
+        if (cachedPassages != null) {
+            value = cachedPassages
+            return@produceState
+        }
         value = withContext(Dispatchers.IO) {
             chaptersToDisplay.map { reading ->
                 manager.readChapter(reading, manager.selectedBible)
@@ -100,13 +112,12 @@ fun DailyReadingView(
 
                         Column {
                             Text(
-                                text = dailyReading.date.format(dateFormatter),
+                                text = formattedDate,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
-                            val summary = dailyReading.reading.joinToString(", ") { "${it.book} ${it.chapterNumber}" }
                             Text(
-                                text = "Assigned Readings: $summary",
+                                text = "Assigned Readings: $readingSummary",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -228,8 +239,11 @@ fun DailyReadingView(
                     }
 
                     if (audioService != null) {
+                        val hasAudioForDay = remember(dailyReading, audioService.totalChaptersMatched) {
+                            audioService.hasAudioForDailyReading(dailyReading)
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (audioService.hasAudioForDailyReading(dailyReading)) {
+                            if (hasAudioForDay) {
                                 Button(
                                     onClick = {
                                         if (selectedReadingIndex in dailyReading.reading.indices) {
@@ -316,137 +330,175 @@ fun DailyReadingView(
                         sessionState?.saveDailyScrollPosition(dailyReading.date, selectedReadingIndex, index, offset)
                     }
                 )
+                val chapterCardShapeTop = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+                val chapterCardShapeBottom = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
+                val chapterCardShapeFull = RoundedCornerShape(12.dp)
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 28.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(24.dp)
+                        .padding(horizontal = 28.dp, vertical = 16.dp)
                 ) {
-                    items(passages) { passage ->
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    passages.forEachIndexed { passageIdx, passage ->
+                        val passageKey = "${passage.bookName}_${passage.chapterNumber}_$passageIdx"
+                        val hasLazyVerses = passage.error == null && passage.verses.isNotEmpty()
+
+                        item(key = "${passageKey}_header") {
+                            if (passageIdx > 0) {
+                                Spacer(Modifier.height(24.dp))
+                            }
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = if (hasLazyVerses) chapterCardShapeTop else chapterCardShapeFull,
+                                color = MaterialTheme.colorScheme.surface
                             ) {
-                                // Chapter Title Bar
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = 20.dp,
+                                            end = 20.dp,
+                                            top = 20.dp,
+                                            bottom = if (hasLazyVerses) 14.dp else 20.dp
+                                        ),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    Text(
-                                        text = "${passage.bookName} ${passage.chapterNumber}",
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                    // Chapter Title Bar
                                     Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (audioService != null) {
-                                            val currentChapterReading = Reading(passage.bookName, passage.chapterNumber)
-                                            if (audioService.hasAudioForReading(currentChapterReading)) {
-                                                FilledTonalButton(
-                                                    onClick = { audioService.playReading(currentChapterReading) },
-                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                                    modifier = Modifier.height(30.dp)
+                                        Text(
+                                            text = "${passage.bookName} ${passage.chapterNumber}",
+                                            style = MaterialTheme.typography.headlineMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            if (audioService != null) {
+                                                val currentChapterReading = remember(passage.bookName, passage.chapterNumber) {
+                                                    Reading(passage.bookName, passage.chapterNumber)
+                                                }
+                                                val hasChapterAudio = remember(currentChapterReading, audioService.totalChaptersMatched) {
+                                                    audioService.hasAudioForReading(currentChapterReading)
+                                                }
+                                                if (hasChapterAudio) {
+                                                    FilledTonalButton(
+                                                        onClick = { audioService.playReading(currentChapterReading) },
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                        modifier = Modifier.height(30.dp)
+                                                    ) {
+                                                        Text("🎧 Listen", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                                    }
+                                                }
+                                            }
+
+                                            manager.selectedBible?.let { bible ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer
                                                 ) {
-                                                    Text("🎧 Listen", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                                    Text(
+                                                        text = "${bible.name}",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    )
                                                 }
                                             }
                                         }
+                                    }
 
-                                        manager.selectedBible?.let { bible ->
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = MaterialTheme.colorScheme.primaryContainer
+                                    HorizontalDivider()
+
+                                    if (passage.error != null) {
+                                        // Error display
+                                        Surface(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 Text(
-                                                    text = "${bible.name}",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    text = "Could not display passage",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
                                                 )
+                                                Text(
+                                                    text = passage.error,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                                Button(
+                                                    onClick = onOpenDownload,
+                                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                                                ) {
+                                                    Text("Download or Change Translation")
+                                                }
                                             }
                                         }
+                                    } else if (passage.verses.isEmpty()) {
+                                        // Fallback text
+                                        Text(
+                                            text = passage.fullText,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            lineHeight = 28.sp
+                                        )
                                     }
                                 }
+                            }
+                        }
 
-                                HorizontalDivider()
-
-                                if (passage.error != null) {
-                                    // Error display
-                                    Surface(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
-                                        shape = RoundedCornerShape(8.dp)
+                        if (hasLazyVerses) {
+                            val lastVerseIdx = passage.verses.lastIndex
+                            itemsIndexed(
+                                items = passage.verses,
+                                key = { vIdx, verse -> "${passageKey}_v_${verse.verseNumber}_$vIdx" }
+                            ) { vIdx, verse ->
+                                val isLast = vIdx == lastVerseIdx
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = if (isLast) chapterCardShapeBottom else RoundedCornerShape(0.dp),
+                                    color = MaterialTheme.colorScheme.surface
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(
+                                                start = 20.dp,
+                                                end = 20.dp,
+                                                top = 0.dp,
+                                                bottom = if (isLast) 20.dp else 10.dp
+                                            ),
+                                        verticalAlignment = Alignment.Top
                                     ) {
-                                        Column(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
+                                        if (verse.verseNumber > 0) {
                                             Text(
-                                                text = "Could not display passage",
-                                                style = MaterialTheme.typography.titleSmall,
+                                                text = "${verse.verseNumber}",
+                                                style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .width(34.dp)
+                                                    .padding(top = 2.dp)
                                             )
-                                            Text(
-                                                text = passage.error,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onErrorContainer
-                                            )
-                                            Button(
-                                                onClick = onOpenDownload,
-                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                                            ) {
-                                                Text("Download or Change Translation")
-                                            }
+                                        } else {
+                                            Spacer(Modifier.width(34.dp))
                                         }
-                                    }
-                                } else if (passage.verses.isEmpty()) {
-                                    // Fallback text
-                                    Text(
-                                        text = passage.fullText,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        lineHeight = 28.sp
-                                    )
-                                } else {
-                                    // Render verses
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        passage.verses.forEach { verse ->
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.Top
-                                            ) {
-                                                if (verse.verseNumber > 0) {
-                                                    Text(
-                                                        text = "${verse.verseNumber}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier
-                                                            .width(34.dp)
-                                                            .padding(top = 2.dp)
-                                                    )
-                                                } else {
-                                                    Spacer(Modifier.width(34.dp))
-                                                }
-                                                Text(
-                                                    text = verse.text,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    lineHeight = 26.sp,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                            }
-                                        }
+                                        Text(
+                                            text = verse.text,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            lineHeight = 26.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                     }
                                 }
                             }
