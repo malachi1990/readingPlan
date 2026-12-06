@@ -32,10 +32,10 @@ object OsisConverter {
     private val IGNORE_CASE_DOT_ALL = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
 
     private val COMMENT_REGEX = Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL)
-    private val HEAD_REGEX = Regex("""<head[^>]*>.*?</head>""", IGNORE_CASE_DOT_ALL)
-    private val SCRIPT_REGEX = Regex("""<script[^>]*>.*?</script>""", IGNORE_CASE_DOT_ALL)
-    private val STYLE_REGEX = Regex("""<style[^>]*>.*?</style>""", IGNORE_CASE_DOT_ALL)
-    private val BODY_REGEX = Regex("""<body[^>]*>(.*?)</body>""", IGNORE_CASE_DOT_ALL)
+    private val HEAD_REGEX = Regex("""<head\b[^>]*>.*?</head>""", IGNORE_CASE_DOT_ALL)
+    private val SCRIPT_REGEX = Regex("""<script\b[^>]*>.*?</script>""", IGNORE_CASE_DOT_ALL)
+    private val STYLE_REGEX = Regex("""<style\b[^>]*>.*?</style>""", IGNORE_CASE_DOT_ALL)
+    private val BODY_REGEX = Regex("""<body\b[^>]*>(.*?)</body>""", IGNORE_CASE_DOT_ALL)
 
     private val PRE_REGEX = Regex("""<pre\b[^>]*>(.*?)</pre>""", IGNORE_CASE_DOT_ALL)
     private val PRE_NEWLINE_REGEX = Regex("""\r\n|\r|\n""")
@@ -78,8 +78,12 @@ object OsisConverter {
     private val EM_I_REGEX = Regex("""<(?:em|i)\b[^>]*>(.*?)</(?:em|i)>""", IGNORE_CASE_DOT_ALL)
     private val STRONG_B_REGEX = Regex("""<(?:strong|b)\b[^>]*>(.*?)</(?:strong|b)>""", IGNORE_CASE_DOT_ALL)
     private val U_REGEX = Regex("""<u\b[^>]*>(.*?)</u>""", IGNORE_CASE_DOT_ALL)
+    private val SUP_REGEX = Regex("""<sup\b[^>]*>(.*?)</sup>""", IGNORE_CASE_DOT_ALL)
+    private val SUB_REGEX = Regex("""<sub\b[^>]*>(.*?)</sub>""", IGNORE_CASE_DOT_ALL)
 
     private val REF_ANCHOR_REGEX = Regex("""<a\b[^>]*osisRef=["']([^"']+)["'][^>]*>(.*?)</a>""", IGNORE_CASE_DOT_ALL)
+    private val INTERNAL_ANCHOR_REGEX = Regex("""<a\b([^>]*)href=["']#([^"']+)["']([^>]*)>(.*?)</a>""", IGNORE_CASE_DOT_ALL)
+    private val ANCHOR_ID_ATTR_REGEX = Regex("""\bid=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val GENERIC_ANCHOR_REGEX = Regex("""<a\b[^>]*>(.*?)</a>""", IGNORE_CASE_DOT_ALL)
 
     private val EMPTY_HI_REGEX = Regex("""<hi\b[^>]*>([\s\u00A0]*(?:(?:&#160;|&#13;)[\s\u00A0]*)*)</hi>""", RegexOption.IGNORE_CASE)
@@ -104,11 +108,20 @@ object OsisConverter {
     private val INTER_BLOCK_WS_REGEX = Regex("""($BLOCK_BOUNDARY_PATTERN)$WS_AND_CR_PATTERN(?=$BLOCK_BOUNDARY_PATTERN)""")
     private val COLLAPSE_NEWLINES_REGEX = Regex("""(?:(?:&#13;)?\n[ \t]*){2,}""")
     private val EDGE_TRIM_REGEX = Regex("""^(?:[\s\u00A0]|&#13;)+|(?:[\s\u00A0]|&#13;)+$""")
+    private val P_BALANCE_TAG_REGEX = Regex(
+        """</?(?:p|title|list|table|div|q|item|row|cell|note)\b[^>]*>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TOP_LEVEL_BLOCK_TAG_REGEX = Regex("""<(?:p|title|div|q|list|table)\b""", RegexOption.IGNORE_CASE)
 
-    private val ANY_TAG_REGEX = Regex("""</?([a-zA-Z0-9]+)(\s+[^>]*)?/?>""")
+    private val ANY_TAG_REGEX = Regex("""</?([a-zA-Z0-9:-]+)(\s+[^>]*)?/?>""")
     private val TITLE_LEVEL_REGEX = Regex("""level=["']?(\d)["']?""")
     private val HI_TYPE_REGEX = Regex("""type=["']?([a-zA-Z]+)["']?""")
     private val OSIS_REF_ATTR_REGEX = Regex("""osisRef=["']([^"']+)["']""")
+    private val P_ID_ATTR_REGEX = Regex("""\b(?:osisID|id)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val REF_TYPE_ATTR_REGEX = Regex("""\btype=["']([^"']+)["']""")
+    private val REF_OSIS_ID_ATTR_REGEX = Regex("""\bosisID=["']([^"']+)["']""")
+    private val REF_CANONICAL_ATTR_REGEX = Regex("""\bcanonical=["']([^"']+)["']""")
     private val DISALLOWED_OSIS_ID_REGEX = Regex("""[^a-zA-Z0-9._-]""")
 
     private val HTML_ENTITY_MAP = mapOf(
@@ -339,7 +352,14 @@ object OsisConverter {
 
         // 13. Paragraphs: ensure separation between paragraphs
         if (text.contains("<p", ignoreCase = true) || text.contains("</p", ignoreCase = true)) {
-            text = P_OPEN_REGEX.replace(text, "\n<p>")
+            text = P_OPEN_REGEX.replace(text) { m ->
+                val idMatch = P_ID_ATTR_REGEX.find(m.value)
+                if (idMatch != null) {
+                    "\n<p osisID=\"${escapeXml(idMatch.groupValues[1])}\">"
+                } else {
+                    "\n<p>"
+                }
+            }
             text = P_CLOSE_REGEX.replace(text, "</p>\n")
         }
 
@@ -359,12 +379,29 @@ object OsisConverter {
         if (text.contains("<u", ignoreCase = true)) {
             text = U_REGEX.replace(text) { m -> "<hi type=\"underline\">${m.groupValues[1]}</hi>" }
         }
+        if (text.contains("<sup", ignoreCase = true)) {
+            text = SUP_REGEX.replace(text) { m -> "<hi type=\"super\">${m.groupValues[1]}</hi>" }
+        }
+        if (text.contains("<sub", ignoreCase = true)) {
+            text = SUB_REGEX.replace(text) { m -> "<hi type=\"sub\">${m.groupValues[1]}</hi>" }
+        }
 
         // 16. Bible reference anchors or hyperlinks
         if (text.contains("<a", ignoreCase = true)) {
             if (text.contains("osisRef", ignoreCase = true)) {
                 text = REF_ANCHOR_REGEX.replace(text) { m ->
                     "<reference osisRef=\"${escapeXml(m.groupValues[1])}\">${m.groupValues[2]}</reference>"
+                }
+            }
+            if (text.contains("href=\"#", ignoreCase = true) || text.contains("href='#", ignoreCase = true)) {
+                text = INTERNAL_ANCHOR_REGEX.replace(text) { m ->
+                    val attrs = m.groupValues[1] + " " + m.groupValues[3]
+                    val target = m.groupValues[2]
+                    val inner = m.groupValues[4]
+                    val idVal = ANCHOR_ID_ATTR_REGEX.find(attrs)?.groupValues?.get(1)
+                    val refType = if (target.startsWith("fnref", ignoreCase = true)) "x-footnote-back" else "x-footnote"
+                    val idAttr = if (!idVal.isNullOrBlank()) " osisID=\"${escapeXml(idVal)}\"" else ""
+                    "<reference type=\"$refType\" osisRef=\"${escapeXml(target)}\"$idAttr canonical=\"true\">$inner</reference>"
                 }
             }
             // General anchors: strip the tag, keep inner text
@@ -416,20 +453,89 @@ object OsisConverter {
             }
         }
 
+        // 22.5 Balance any dangling/unclosed <p> tags from messy or fragment-split HTML
+        if (text.contains("<p", ignoreCase = true) || text.contains("</p", ignoreCase = true)) {
+            val balanced = balanceParagraphTags(text)
+            if (balanced != null) {
+                text = EMPTY_P_REGEX.replace(balanced, "\n")
+                text = INTER_BLOCK_WS_REGEX.replace(text) { m -> "${m.groupValues[1]}\n" }
+                text = COLLAPSE_NEWLINES_REGEX.replace(text, "\n")
+            }
+        }
+
         // 23. Ensure text is enclosed in at least <p> tags if no block tags exist
         val trimmed = EDGE_TRIM_REGEX.replace(text, "")
-        if (trimmed.isNotBlank() &&
-            !trimmed.startsWith("<p") &&
-            !trimmed.startsWith("<title") &&
-            !trimmed.startsWith("<div") &&
-            !trimmed.startsWith("<q") &&
-            !trimmed.startsWith("<list") &&
-            !trimmed.startsWith("<table")
-        ) {
-            return "<p>$trimmed</p>"
+        if (trimmed.isNotBlank()) {
+            val firstBlock = TOP_LEVEL_BLOCK_TAG_REGEX.find(trimmed)
+            if (firstBlock == null) {
+                return "<p>$trimmed</p>"
+            }
+            if (firstBlock.range.first > 0) {
+                val leading = EDGE_TRIM_REGEX.replace(trimmed.substring(0, firstBlock.range.first), "")
+                if (leading.isNotBlank()) {
+                    return "<p>$leading</p>\n${trimmed.substring(firstBlock.range.first)}"
+                }
+            }
         }
 
         return if (trimmed.isBlank()) "<p></p>" else trimmed
+    }
+
+    private fun balanceParagraphTags(input: String): String? {
+        val out = StringBuilder(input.length + 32)
+        var cursor = 0
+        var inOpenP = false
+        var changed = false
+
+        for (m in P_BALANCE_TAG_REGEX.findAll(input)) {
+            if (m.range.first > cursor) {
+                out.append(input, cursor, m.range.first)
+            }
+            cursor = m.range.last + 1
+            val token = m.value
+            val isClosing = token.startsWith("</")
+            val isSelfClosing = !isClosing && token.endsWith("/>")
+            val isP = (token.length >= 3 && (token[1] == 'p' || token[1] == 'P') && !token[2].isLetterOrDigit()) ||
+                (isClosing && token.length >= 4 && (token[2] == 'p' || token[2] == 'P') && !token[3].isLetterOrDigit())
+
+            if (isP) {
+                when {
+                    isSelfClosing -> changed = true
+                    isClosing -> {
+                        if (inOpenP) {
+                            out.append("</p>")
+                            inOpenP = false
+                        } else {
+                            changed = true
+                        }
+                    }
+                    else -> {
+                        if (inOpenP) {
+                            out.append("</p>\n")
+                            changed = true
+                        }
+                        out.append(token)
+                        inOpenP = true
+                    }
+                }
+            } else {
+                if (inOpenP) {
+                    out.append("</p>\n")
+                    inOpenP = false
+                    changed = true
+                }
+                out.append(token)
+            }
+        }
+
+        if (cursor < input.length) {
+            out.append(input, cursor, input.length)
+        }
+        if (inOpenP) {
+            out.append("</p>")
+            changed = true
+        }
+        return if (changed) out.toString() else null
     }
 
     private fun stripDisallowedTags(input: String): String {
@@ -463,14 +569,27 @@ object OsisConverter {
             "lb" -> "<lb/>"
             "list" -> "<list>"
             "item" -> "<item>"
-            "p" -> "<p>"
+            "p" -> {
+                val osisId = REF_OSIS_ID_ATTR_REGEX.find(fullTag)?.groupValues?.get(1)
+                if (osisId != null) "<p osisID=\"$osisId\">" else "<p>"
+            }
             "div" -> "<div type=\"section\">"
             "table" -> "<table>"
             "row" -> "<row>"
             "cell" -> "<cell>"
             "reference" -> {
                 val osisRef = OSIS_REF_ATTR_REGEX.find(fullTag)?.groupValues?.get(1)
-                if (osisRef != null) "<reference osisRef=\"$osisRef\">" else "<reference>"
+                val type = REF_TYPE_ATTR_REGEX.find(fullTag)?.groupValues?.get(1)
+                val osisId = REF_OSIS_ID_ATTR_REGEX.find(fullTag)?.groupValues?.get(1)
+                val canonical = REF_CANONICAL_ATTR_REGEX.find(fullTag)?.groupValues?.get(1)
+                buildString {
+                    append("<reference")
+                    if (type != null) append(" type=\"").append(type).append("\"")
+                    if (osisRef != null) append(" osisRef=\"").append(osisRef).append("\"")
+                    if (osisId != null) append(" osisID=\"").append(osisId).append("\"")
+                    if (canonical != null) append(" canonical=\"").append(canonical).append("\"")
+                    append(">")
+                }
             }
             else -> if (isSelfClosing) "<$tagName/>" else "<$tagName>"
         }

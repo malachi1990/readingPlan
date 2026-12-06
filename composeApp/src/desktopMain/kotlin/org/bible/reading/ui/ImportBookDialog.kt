@@ -102,10 +102,10 @@ private fun extractDroppedBookFiles(event: DragAndDropEvent): DroppedFilesResult
 }
 
 /**
- * Opens a native OS file chooser dialog to select one or more book files (.epub, .pdf, etc.) for import.
+ * Opens a native OS file chooser dialog to select one or more book files (.epub, .pdf, .mobi, etc.) for import.
  */
 fun openBooksFileChooser(
-    title: String = "Select Book(s) to Import (EPUB, PDF)",
+    title: String = "Select Book(s) to Import (EPUB, PDF, MOBI)",
     onFilesSelected: (List<File>) -> Unit
 ) {
     try {
@@ -141,10 +141,10 @@ fun openBooksFileChooser(
 }
 
 /**
- * Opens a native OS file chooser dialog to select a book file (.epub, .pdf, etc.) for import.
+ * Opens a native OS file chooser dialog to select a book file (.epub, .pdf, .mobi, etc.) for import.
  */
 fun openBookFileChooser(
-    title: String = "Select Book to Import (EPUB, PDF)",
+    title: String = "Select Book to Import (EPUB, PDF, MOBI)",
     onFileSelected: (File) -> Unit
 ) {
     openBooksFileChooser(title = title) { files ->
@@ -156,6 +156,13 @@ fun openBookFileChooser(
  * Clickable status pill showing active background imports or completed/failed counts.
  * Opens the local import queue view when clicked.
  */
+private data class ImportQueueSummary(
+    val totalCount: Int,
+    val successCount: Int,
+    val failedCount: Int,
+    val cancelledCount: Int
+)
+
 @Composable
 fun ImportQueueStatusChip(
     importService: BookImportService,
@@ -166,29 +173,33 @@ fun ImportQueueStatusChip(
             val queue = importService.queueItems
             var success = 0
             var failed = 0
+            var cancelled = 0
             for (item in queue) {
                 when (item.status) {
                     is ImportItemStatus.Success -> success++
                     is ImportItemStatus.Failed -> failed++
+                    is ImportItemStatus.Cancelled -> cancelled++
                     else -> {}
                 }
             }
-            Triple(queue.size, success, failed)
+            ImportQueueSummary(queue.size, success, failed, cancelled)
         }
     }
-    val (totalCount, successCount, failedCount) = summary
+    val (totalCount, successCount, failedCount, cancelledCount) = summary
     if (totalCount == 0) return
 
     val isImporting = importService.isProcessing
-    val doneCount = successCount + failedCount
+    val doneCount = successCount + failedCount + cancelledCount
     val chipContainerColor = when {
         isImporting -> MaterialTheme.colorScheme.tertiaryContainer
         failedCount > 0 -> MaterialTheme.colorScheme.errorContainer
+        cancelledCount > 0 && successCount == 0 -> MaterialTheme.colorScheme.surfaceVariant
         else -> MaterialTheme.colorScheme.primaryContainer
     }
     val chipContentColor = when {
         isImporting -> MaterialTheme.colorScheme.onTertiaryContainer
         failedCount > 0 -> MaterialTheme.colorScheme.onErrorContainer
+        cancelledCount > 0 && successCount == 0 -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.onPrimaryContainer
     }
     Surface(
@@ -211,8 +222,10 @@ fun ImportQueueStatusChip(
                 )
             }
             val label = when {
-                isImporting -> "Importing ${doneCount + 1}/$totalCount"
+                isImporting -> "Importing ${(doneCount + 1).coerceAtMost(totalCount)}/$totalCount"
                 failedCount > 0 -> "⚠️ $successCount/$totalCount imported"
+                cancelledCount > 0 && successCount == 0 -> "⛔ Import cancelled"
+                cancelledCount > 0 -> "⚠️ $successCount/$totalCount imported"
                 else -> "✅ $successCount imported"
             }
             Text(
@@ -226,7 +239,7 @@ fun ImportQueueStatusChip(
 }
 
 /**
- * Local book import tab content supporting queueing multiple EPUB/PDF files via
+ * Local book import tab content supporting queueing multiple EPUB/PDF/MOBI files via
  * drag-and-drop or a multi-select file dialog, persistent loaded references,
  * a live/completed progress bar, and "Run in Background" modal dismissal.
  */
@@ -236,9 +249,9 @@ fun LocalBookImportContent(
     manager: SwordManager,
     onDismiss: () -> Unit,
     onImportSuccess: (Book) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    importService: BookImportService = manager.importService
 ) {
-    val importService = manager.importService
     val items = importService.queueItems
     val isProcessing = importService.isProcessing
 
@@ -248,13 +261,16 @@ fun LocalBookImportContent(
     val failureCount by remember(importService) {
         derivedStateOf { importService.queueItems.count { it.status is ImportItemStatus.Failed } }
     }
+    val cancelledCount by remember(importService) {
+        derivedStateOf { importService.queueItems.count { it.status is ImportItemStatus.Cancelled } }
+    }
     val pendingCount by remember(importService) {
         derivedStateOf { importService.queueItems.count { it.status is ImportItemStatus.Pending } }
     }
     val activeItem by remember(importService) {
         derivedStateOf { importService.queueItems.firstOrNull { it.status is ImportItemStatus.InProgress } }
     }
-    val completedCount = successfulBooks.size + failureCount
+    val completedCount = successfulBooks.size + failureCount + cancelledCount
 
     var selectedBookToOpen by remember { mutableStateOf<Book?>(null) }
     LaunchedEffect(successfulBooks) {
@@ -436,14 +452,20 @@ fun LocalBookImportContent(
                     val currentActiveItem = activeItem
                     val statusHeading = when {
                         isProcessing && currentActiveItem != null ->
-                            "Importing ${completedCount + 1} of ${items.size}: ${currentActiveItem.file.name}" +
+                            "Importing ${(completedCount + 1).coerceAtMost(items.size)} of ${items.size}: ${currentActiveItem.file.name}" +
                                 if (pendingCount > 0) " ($pendingCount queued)" else ""
-                        failureCount == 0 ->
+                        failureCount == 0 && cancelledCount == 0 ->
                             "✅ ${successfulBooks.size} of ${items.size} loaded & imported"
-                        successfulBooks.isEmpty() ->
+                        successfulBooks.isEmpty() && failureCount == 0 && cancelledCount > 0 ->
+                            "⛔ $cancelledCount of ${items.size} cancelled"
+                        successfulBooks.isEmpty() && cancelledCount == 0 ->
                             "❌ $failureCount of ${items.size} failed"
                         else ->
-                            "⚠️ ${successfulBooks.size} of ${items.size} imported • $failureCount failed"
+                            buildString {
+                                append("⚠️ ${successfulBooks.size} of ${items.size} imported")
+                                if (failureCount > 0) append(" • $failureCount failed")
+                                if (cancelledCount > 0) append(" • $cancelledCount cancelled")
+                            }
                     }
                     Text(
                         text = statusHeading,
@@ -451,8 +473,9 @@ fun LocalBookImportContent(
                         fontWeight = FontWeight.SemiBold,
                         color = when {
                             isProcessing -> MaterialTheme.colorScheme.primary
-                            failureCount == 0 -> MaterialTheme.colorScheme.primary
-                            else -> MaterialTheme.colorScheme.error
+                            failureCount > 0 -> MaterialTheme.colorScheme.error
+                            cancelledCount > 0 && successfulBooks.isEmpty() -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.primary
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -519,6 +542,7 @@ fun LocalBookImportContent(
                         color = when (item.status) {
                             is ImportItemStatus.Success -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
                             is ImportItemStatus.Failed -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                            is ImportItemStatus.Cancelled -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                             is ImportItemStatus.InProgress -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f)
                             ImportItemStatus.Pending -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                         },
@@ -553,6 +577,7 @@ fun LocalBookImportContent(
                                     }
                                 }
                                 is ImportItemStatus.Failed -> Text("❌", fontSize = 16.sp)
+                                is ImportItemStatus.Cancelled -> Text("⛔", fontSize = 16.sp)
                             }
 
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -611,6 +636,13 @@ fun LocalBookImportContent(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                    is ImportItemStatus.Cancelled -> {
+                                        Text(
+                                            text = "Cancelled",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
 
@@ -630,13 +662,24 @@ fun LocalBookImportContent(
                                     ) {
                                         Text("Open", fontSize = 11.sp)
                                     }
-                                } else if (item.status is ImportItemStatus.Failed) {
+                                } else if (item.status is ImportItemStatus.Failed || item.status is ImportItemStatus.Cancelled) {
                                     TextButton(
                                         onClick = { importService.retryItem(item.id) },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                         modifier = Modifier.height(28.dp)
                                     ) {
                                         Text("Retry", fontSize = 11.sp)
+                                    }
+                                } else if (item.status is ImportItemStatus.InProgress) {
+                                    TextButton(
+                                        onClick = { importService.cancelItem(item.id) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(28.dp),
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        )
+                                    ) {
+                                        Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
 
@@ -674,6 +717,14 @@ fun LocalBookImportContent(
             Spacer(Modifier.weight(1f))
 
             if (isProcessing) {
+                OutlinedButton(
+                    onClick = { importService.cancelAll() },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text(if (pendingCount > 0) "Cancel All" else "Cancel Import")
+                }
                 Button(onClick = onDismiss) {
                     Text("Run in Background")
                 }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
+import androidx.compose.foundation.v2.ScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,16 +24,30 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key as ComposeKey
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.BaselineShift
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,6 +60,8 @@ import kotlinx.coroutines.withContext
 import org.bible.reading.dto.Reading
 import org.bible.reading.jsword.ChapterPassage
 import org.bible.reading.jsword.ModuleBook
+import org.bible.reading.jsword.RichParagraph
+import org.bible.reading.jsword.RichTextSpan
 import org.bible.reading.jsword.SwordManager
 import org.bible.reading.notes.NotesRepository
 import org.bible.reading.notes.ui.NotesPanel
@@ -90,6 +107,16 @@ fun FurtherStudyView(
 ) {
     val coroutineScope = rememberCoroutineScope()
 
+    val installedModulesRevision = manager.installedModulesRevision
+    val installedBooksSnapshot by remember(manager, installedModulesRevision) {
+        derivedStateOf { manager.installedBooks.toList() }
+    }
+    val installedBooksKey = remember(installedBooksSnapshot, installedModulesRevision) {
+        installedModulesRevision to installedBooksSnapshot.map {
+            "${it.initials}|${it.name}|${it.bookCategory.name}"
+        }
+    }
+
     // Category filter for module selector
     var categoryTab by remember {
         mutableStateOf(
@@ -103,27 +130,25 @@ fun FurtherStudyView(
     }
 
     // Selected primary module
-    var selectedModule by remember(manager.installedBooks) {
+    val hasPendingUninstallOnMount =
+        (sessionState?.furtherStudyLastHandledUninstallRevision ?: manager.moduleUninstallRevision) < manager.moduleUninstallRevision
+    var selectedModule by remember(manager) {
         mutableStateOf<Book?>(
             manager.pendingStudyModule
-                ?: sessionState?.furtherStudySelectedModuleInitials?.let { init ->
-                    manager.installedBooks.firstOrNull { it.initials.equals(init, ignoreCase = true) }
+                ?: if (hasPendingUninstallOnMount) {
+                    resolveFurtherStudyFallbackModule(manager, installedBooksSnapshot)
+                } else {
+                    sessionState?.furtherStudySelectedModuleInitials?.let { init ->
+                        installedBooksSnapshot.firstOrNull { it.initials.equals(init, ignoreCase = true) }
+                    } ?: resolveFurtherStudyFallbackModule(manager, installedBooksSnapshot)
                 }
-                ?: manager.selectedBible
-                ?: manager.installedBooks.firstOrNull()
         )
     }
-    LaunchedEffect(selectedModule) {
-        selectedModule?.let { sessionState?.furtherStudySelectedModuleInitials = it.initials }
+    var localHandledUninstallRevision by remember(manager) {
+        mutableStateOf(sessionState?.furtherStudyLastHandledUninstallRevision ?: manager.moduleUninstallRevision)
     }
-
-    // Keep selectedModule valid if installedBooks changes
-    LaunchedEffect(manager.installedBooks) {
-        if (selectedModule == null || !manager.installedBooks.contains(selectedModule)) {
-            selectedModule = sessionState?.furtherStudySelectedModuleInitials?.let { init ->
-                manager.installedBooks.firstOrNull { it.initials.equals(init, ignoreCase = true) }
-            } ?: manager.selectedBible ?: manager.installedBooks.firstOrNull()
-        }
+    LaunchedEffect(selectedModule) {
+        sessionState?.furtherStudySelectedModuleInitials = selectedModule?.initials
     }
 
     // Honor external requests to open a specific module (e.g. from ImportQueueDialog)
@@ -145,17 +170,66 @@ fun FurtherStudyView(
     LaunchedEffect(isParallelMode) {
         sessionState?.furtherStudyIsParallelMode = isParallelMode
     }
-    var secondaryModule by remember(manager.installedBooks) {
+    var secondaryModule by remember(manager) {
         mutableStateOf<Book?>(
             sessionState?.furtherStudySecondaryModuleInitials?.let { init ->
-                manager.installedBooks.firstOrNull { it.initials.equals(init, ignoreCase = true) }
+                installedBooksSnapshot.firstOrNull { it.initials.equals(init, ignoreCase = true) }
             }
-                ?: manager.installedBooks.firstOrNull { it.bookCategory == BookCategory.COMMENTARY }
-                ?: manager.installedBooks.firstOrNull { it != selectedModule }
+                ?: installedBooksSnapshot.firstOrNull { it.bookCategory == BookCategory.COMMENTARY }
+                ?: installedBooksSnapshot.firstOrNull { !it.initials.equals(selectedModule?.initials, ignoreCase = true) }
         )
     }
     LaunchedEffect(secondaryModule) {
         sessionState?.furtherStudySecondaryModuleInitials = secondaryModule?.initials
+    }
+
+    // Keep selectedModule and secondaryModule synchronized when modules are installed or uninstalled
+    LaunchedEffect(installedBooksKey, manager.moduleUninstallRevision) {
+        val currentUninstallRevision = manager.moduleUninstallRevision
+        val uninstallOccurred = currentUninstallRevision > localHandledUninstallRevision
+
+        if (uninstallOccurred) {
+            localHandledUninstallRevision = currentUninstallRevision
+            sessionState?.furtherStudyLastHandledUninstallRevision = currentUninstallRevision
+            if (manager.pendingStudyModule == null) {
+                val fallback = resolveFurtherStudyFallbackModule(manager, installedBooksSnapshot)
+                selectedModule = fallback
+                sessionState?.furtherStudySelectedModuleInitials = fallback?.initials
+                if (fallback != null && categoryTab != ModuleCategoryTab.ALL && categoryTab.category != fallback.bookCategory) {
+                    categoryTab = ModuleCategoryTab.ALL
+                }
+            }
+        } else {
+            val current = selectedModule
+            val matchingInstalled = current?.let { sel ->
+                installedBooksSnapshot.firstOrNull { it.initials.equals(sel.initials, ignoreCase = true) }
+            }
+            if (current == null || matchingInstalled == null) {
+                val fallback = sessionState?.furtherStudySelectedModuleInitials?.let { init ->
+                    installedBooksSnapshot.firstOrNull { it.initials.equals(init, ignoreCase = true) }
+                } ?: resolveFurtherStudyFallbackModule(manager, installedBooksSnapshot)
+                selectedModule = fallback
+                sessionState?.furtherStudySelectedModuleInitials = fallback?.initials
+                if (fallback != null && categoryTab != ModuleCategoryTab.ALL && categoryTab.category != fallback.bookCategory) {
+                    categoryTab = ModuleCategoryTab.ALL
+                }
+            } else if (matchingInstalled !== current && matchingInstalled != current) {
+                selectedModule = matchingInstalled
+            }
+        }
+
+        val currentSecondary = secondaryModule
+        val matchingSecondary = currentSecondary?.let { sec ->
+            installedBooksSnapshot.firstOrNull { it.initials.equals(sec.initials, ignoreCase = true) }
+        }
+        if (currentSecondary == null || matchingSecondary == null) {
+            secondaryModule = installedBooksSnapshot.firstOrNull { it.bookCategory == BookCategory.COMMENTARY }
+                ?: installedBooksSnapshot.firstOrNull { !it.initials.equals(selectedModule?.initials, ignoreCase = true) }
+                ?: installedBooksSnapshot.firstOrNull()
+            sessionState?.furtherStudySecondaryModuleInitials = secondaryModule?.initials
+        } else if (matchingSecondary !== currentSecondary && matchingSecondary != currentSecondary) {
+            secondaryModule = matchingSecondary
+        }
     }
 
     // Notes panel toggle
@@ -261,9 +335,14 @@ fun FurtherStudyView(
             val restoredIdx = when {
                 savedPos == null -> 0
                 savedPos.selectedKeyName != null -> {
-                    loadedKeys.indexOfFirst { it.name == savedPos.selectedKeyName }
-                        .takeIf { it >= 0 }
-                        ?: savedPos.selectedKeyIndex.coerceIn(0, (loadedKeys.size - 1).coerceAtLeast(0))
+                    val atSavedIndex = loadedKeys.getOrNull(savedPos.selectedKeyIndex)
+                    if (atSavedIndex != null && atSavedIndex.name == savedPos.selectedKeyName) {
+                        savedPos.selectedKeyIndex
+                    } else {
+                        loadedKeys.indexOfFirst { it.name == savedPos.selectedKeyName }
+                            .takeIf { it >= 0 }
+                            ?: savedPos.selectedKeyIndex.coerceIn(0, (loadedKeys.size - 1).coerceAtLeast(0))
+                    }
                 }
                 loadedKeys.isNotEmpty() -> savedPos.selectedKeyIndex.coerceIn(0, loadedKeys.lastIndex)
                 else -> 0
@@ -376,7 +455,7 @@ fun FurtherStudyView(
                                     color = MaterialTheme.colorScheme.primaryContainer
                                 ) {
                                     Text(
-                                        text = "${manager.installedBooks.size} Modules Installed",
+                                        text = "${installedBooksSnapshot.size} Modules Installed",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -414,19 +493,15 @@ fun FurtherStudyView(
                     // Category Filter Chips
                     val showListenModeSelector = isAudioBibleAvailableForModule(selectedModule, audioService) ||
                         (isParallelMode && isAudioBibleAvailableForModule(secondaryModule, audioService))
-                    val categoryCounts by remember(manager) {
-                        derivedStateOf {
-                            val counts = HashMap<BookCategory, Int>(8)
-                            for (book in manager.installedBooks) {
-                                val cat = book.bookCategory
-                                counts[cat] = (counts[cat] ?: 0) + 1
-                            }
-                            counts
+                    val categoryCounts = remember(installedBooksKey) {
+                        val counts = HashMap<BookCategory, Int>(8)
+                        for (book in installedBooksSnapshot) {
+                            val cat = book.bookCategory
+                            counts[cat] = (counts[cat] ?: 0) + 1
                         }
+                        counts
                     }
-                    val totalInstalledCount by remember(manager) {
-                        derivedStateOf { manager.installedBooks.size }
-                    }
+                    val totalInstalledCount = installedBooksSnapshot.size
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -483,18 +558,25 @@ fun FurtherStudyView(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // Primary Module Dropdown
-                        val filteredBooks by remember(manager, categoryTab) {
-                            derivedStateOf {
-                                when (categoryTab) {
-                                    ModuleCategoryTab.ALL -> manager.installedBooks.toList()
-                                    else -> manager.installedBooks.filter { it.bookCategory == categoryTab.category }
-                                }
+                        val filteredBooks = remember(installedBooksKey, categoryTab) {
+                            when (categoryTab) {
+                                ModuleCategoryTab.ALL -> installedBooksSnapshot
+                                else -> installedBooksSnapshot.filter { it.bookCategory == categoryTab.category }
                             }
                         }
 
                         var moduleMenuExpanded by remember { mutableStateOf(false) }
+                        var moduleCardWidthPx by remember { mutableStateOf(0) }
+                        var moduleCardHeightPx by remember { mutableStateOf(0) }
 
-                        Box(modifier = Modifier.weight(1.3f)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .onGloballyPositioned { coords ->
+                                    moduleCardWidthPx = coords.size.width
+                                    moduleCardHeightPx = coords.size.height
+                                }
+                        ) {
                             OutlinedCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -524,45 +606,20 @@ fun FurtherStudyView(
                                 }
                             }
 
-                            DropdownMenu(
+                            FilterableModuleDropdownPopup(
                                 expanded = moduleMenuExpanded,
+                                books = filteredBooks,
+                                booksRevision = installedBooksKey to categoryTab,
+                                selectedBook = selectedModule,
+                                anchorWidthPx = moduleCardWidthPx,
+                                anchorHeightPx = moduleCardHeightPx,
+                                manager = manager,
+                                emptyCategoryMessage = "No modules found in this category",
+                                onSelect = { book ->
+                                    selectedModule = book
+                                },
                                 onDismissRequest = { moduleMenuExpanded = false }
-                            ) {
-                                if (filteredBooks.isEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text("No modules found in this category") },
-                                        onClick = { moduleMenuExpanded = false }
-                                    )
-                                } else {
-                                    filteredBooks.forEach { book ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Column {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.SpaceBetween
-                                                    ) {
-                                                        Text(
-                                                            text = book.name,
-                                                            fontWeight = if (book == selectedModule) FontWeight.Bold else FontWeight.Normal
-                                                        )
-                                                        Spacer(Modifier.width(10.dp))
-                                                    }
-                                                    Text(
-                                                        text = "${book.bookCategory.name} • ${manager.getBookLocationLabel(book)}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            },
-                                            onClick = {
-                                                selectedModule = book
-                                                moduleMenuExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
+                            )
                         }
 
                         // Parallel Mode Toggle (only for verse-based modules)
@@ -581,7 +638,16 @@ fun FurtherStudyView(
                             // Secondary Module Dropdown if Parallel Mode is active
                             if (isParallelMode) {
                                 var secondaryMenuExpanded by remember { mutableStateOf(false) }
-                                Box(modifier = Modifier.weight(1.3f)) {
+                                var secondaryCardWidthPx by remember { mutableStateOf(0) }
+                                var secondaryCardHeightPx by remember { mutableStateOf(0) }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1.3f)
+                                        .onGloballyPositioned { coords ->
+                                            secondaryCardWidthPx = coords.size.width
+                                            secondaryCardHeightPx = coords.size.height
+                                        }
+                                ) {
                                     OutlinedCard(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -611,31 +677,20 @@ fun FurtherStudyView(
                                         }
                                     }
 
-                                    DropdownMenu(
+                                    FilterableModuleDropdownPopup(
                                         expanded = secondaryMenuExpanded,
+                                        books = installedBooksSnapshot,
+                                        booksRevision = installedBooksKey,
+                                        selectedBook = secondaryModule,
+                                        anchorWidthPx = secondaryCardWidthPx,
+                                        anchorHeightPx = secondaryCardHeightPx,
+                                        manager = manager,
+                                        emptyCategoryMessage = "No modules installed",
+                                        onSelect = { book ->
+                                            secondaryModule = book
+                                        },
                                         onDismissRequest = { secondaryMenuExpanded = false }
-                                    ) {
-                                        manager.installedBooks.forEach { book ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.SpaceBetween
-                                                    ) {
-                                                        Text(
-                                                            text = book.name,
-                                                            fontWeight = if (book == secondaryModule) FontWeight.Bold else FontWeight.Normal
-                                                        )
-                                                        Spacer(Modifier.width(8.dp))
-                                                    }
-                                                },
-                                                onClick = {
-                                                    secondaryModule = book
-                                                    secondaryMenuExpanded = false
-                                                }
-                                            )
-                                        }
-                                    }
+                                    )
                                 }
                             }
                         }
@@ -988,6 +1043,7 @@ fun FurtherStudyView(
                                 if (sectionMenuExpanded) {
                                     val density = LocalDensity.current
                                     val sectionListState = rememberLazyListState()
+                                    val hasTreeHierarchy = remember(genBookKeys) { genBookKeys.any { keyTreeDepth(it) > 0 } }
                                     val filteredEntries = remember(genBookKeys, genBookSearchQuery) {
                                         filterIndexedSections(genBookKeys, genBookSearchQuery) { it.name }
                                     }
@@ -998,14 +1054,6 @@ fun FurtherStudyView(
                                             sectionMenuExpanded = false
                                         }
                                     }
-                                    LaunchedEffect(sectionMenuExpanded, genBookSearchQuery) {
-                                        if (sectionMenuExpanded && genBookSearchQuery.isBlank() && filteredEntries.isNotEmpty()) {
-                                            val targetIdx = selectedKeyIndex.coerceIn(0, filteredEntries.lastIndex)
-                                            sectionListState.scrollToItem((targetIdx - 3).coerceAtLeast(0))
-                                        } else if (sectionMenuExpanded) {
-                                            sectionListState.scrollToItem(0)
-                                        }
-                                    }
 
                                     Popup(
                                         alignment = Alignment.TopStart,
@@ -1013,6 +1061,17 @@ fun FurtherStudyView(
                                         onDismissRequest = { sectionMenuExpanded = false },
                                         properties = PopupProperties(focusable = true)
                                     ) {
+                                        LaunchedEffect(genBookSearchQuery) {
+                                            withFrameNanos {}
+                                            if (filteredEntries.isNotEmpty()) {
+                                                if (genBookSearchQuery.isBlank()) {
+                                                    val targetIdx = selectedKeyIndex.coerceIn(0, filteredEntries.lastIndex)
+                                                    sectionListState.scrollToItem((targetIdx - 3).coerceAtLeast(0))
+                                                } else {
+                                                    sectionListState.scrollToItem(0)
+                                                }
+                                            }
+                                        }
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.surface,
@@ -1020,7 +1079,7 @@ fun FurtherStudyView(
                                             shadowElevation = 8.dp,
                                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                             modifier = Modifier
-                                                .width(380.dp)
+                                                .width(if (hasTreeHierarchy) 440.dp else 380.dp)
                                                 .heightIn(max = 460.dp)
                                         ) {
                                             Column {
@@ -1100,6 +1159,8 @@ fun FurtherStudyView(
                                                                 key = { it.index }
                                                             ) { entry ->
                                                                 val isSelected = entry.index == selectedKeyIndex
+                                                                val depth = if (hasTreeHierarchy) keyTreeDepth(entry.value) else 0
+                                                                val hasChildren = hasTreeHierarchy && try { entry.value.childCount > 0 } catch (_: Exception) { false }
                                                                 Row(
                                                                     modifier = Modifier
                                                                         .fillMaxWidth()
@@ -1111,14 +1172,14 @@ fun FurtherStudyView(
                                                                             selectedKeyIndex = entry.index
                                                                             sectionMenuExpanded = false
                                                                         }
-                                                                        .padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                                                                        .padding(start = (12 + depth.coerceAtMost(4) * 14).dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
                                                                     verticalAlignment = Alignment.CenterVertically,
                                                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                                 ) {
                                                                     Text(
                                                                         text = entry.value.name,
                                                                         style = MaterialTheme.typography.bodySmall,
-                                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                                        fontWeight = if (isSelected) FontWeight.Bold else if (hasChildren) FontWeight.SemiBold else FontWeight.Normal,
                                                                         color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
                                                                         else MaterialTheme.colorScheme.onSurface,
                                                                         maxLines = 2,
@@ -1131,7 +1192,7 @@ fun FurtherStudyView(
                                                                             if (mod != null) {
                                                                                 coroutineScope.launch {
                                                                                     val secContent = withContext(Dispatchers.IO) {
-                                                                                        manager.readKeyContent(mod, entry.value)
+                                                                                        manager.readKeyContent(mod, entry.value, stripDuplicateTitle = true)
                                                                                     }
                                                                                     ttsService.queueSection(
                                                                                         title = entry.value.name,
@@ -1194,7 +1255,7 @@ fun FurtherStudyView(
                                                 val nextKeys = genBookKeys.subList(start, end)
                                                 nextKeys.forEach { k ->
                                                     val secContent = withContext(Dispatchers.IO) {
-                                                        manager.readKeyContent(mod, k)
+                                                        manager.readKeyContent(mod, k, stripDuplicateTitle = true)
                                                     }
                                                     ttsService.queueSection(
                                                         title = k.name,
@@ -1289,12 +1350,13 @@ fun FurtherStudyView(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                         }
-                        Text(
-                            text = statusMsg,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = statusMsg,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
                         if (ttsService.isSynthesizing) {
                             TextButton(
                                 onClick = { ttsService.stopReading(audioPlayer) },
@@ -1522,22 +1584,23 @@ fun FurtherStudyView(
                     // General Book / Dictionary Reading Surface
                     val activeKey = genBookKeys.getOrNull(selectedKeyIndex)
                     val hasActiveKeyContent = selectedModule != null && activeKey != null
-                    val cachedKeyContentPair = remember(selectedModule, activeKey, isLoadingGenBookKeys) {
+                    val cachedKeyContentPair = remember(selectedModule, activeKey, selectedKeyIndex, isLoadingGenBookKeys) {
                         if (isLoadingGenBookKeys) {
                             null
                         } else {
-                            manager.getCachedKeyContent(selectedModule, activeKey)?.let { cached ->
-                                cached to stripDuplicateLeadingTitleParagraph(
-                                    TtsTextCleaner.splitIntoParagraphs(cached),
-                                    activeKey?.name
-                                )
+                            val cachedText = manager.getCachedKeyContent(selectedModule, activeKey)
+                            val cachedRich = manager.getCachedFormattedKeyParagraphs(selectedModule, activeKey)
+                            if (cachedText != null && cachedRich != null) {
+                                cachedText to stripDuplicateLeadingRichTitleParagraph(cachedRich, activeKey?.name)
+                            } else {
+                                null
                             }
                         }
                     }
-                    val keyContentPairState by produceState<Pair<String, List<String>>?>(
+                    val keyContentPairState by produceState<Pair<String, List<RichParagraph>>?>(
                         initialValue = cachedKeyContentPair,
                         key1 = selectedModule,
-                        key2 = activeKey,
+                        key2 = activeKey to selectedKeyIndex,
                         key3 = isLoadingGenBookKeys
                     ) {
                         if (isLoadingGenBookKeys) {
@@ -1546,14 +1609,18 @@ fun FurtherStudyView(
                             value = cachedKeyContentPair
                         } else if (selectedModule != null && activeKey != null) {
                             val mod = selectedModule!!
-                            val loaded = withContext(Dispatchers.IO) {
+                            val (loaded, loadedRich) = withContext(Dispatchers.IO) {
                                 manager.readKeyContent(mod, activeKey)
+                                    .let { txt -> txt to manager.readFormattedKeyParagraphs(mod, activeKey) }
                             }
                             val split = withContext(Dispatchers.Default) {
-                                stripDuplicateLeadingTitleParagraph(
-                                    TtsTextCleaner.splitIntoParagraphs(loaded),
-                                    activeKey.name
-                                )
+                                val rawRich = if (loadedRich.isNotEmpty()) {
+                                    loadedRich
+                                } else {
+                                    TtsTextCleaner.splitIntoParagraphs(loaded)
+                                        .map { RichParagraph(spans = listOf(RichTextSpan(text = it))) }
+                                }
+                                stripDuplicateLeadingRichTitleParagraph(rawRich, activeKey.name)
                             }
                             value = loaded to split
                         } else {
@@ -1685,7 +1752,9 @@ fun FurtherStudyView(
 
                                         OutlinedButton(
                                             onClick = {
-                                                copyTextToClipboard(paragraphs.joinToString("\n\n").ifBlank { keyContent })
+                                                copyTextToClipboard(
+                                                    paragraphs.joinToString("\n\n") { it.plainText }.ifBlank { keyContent }
+                                                )
                                                 copyNotification = "Copied ${activeKey?.name} to clipboard!"
                                             },
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -1710,16 +1779,23 @@ fun FurtherStudyView(
                                         initialValue = { sessionState?.getSectionScrollPosition("$genBookSectionKey|text")?.verticalScrollValue ?: 0 },
                                         onSaveValue = { v -> sessionState?.saveSectionVerticalScroll("$genBookSectionKey|text", v) }
                                     )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .verticalScroll(textScrollState)
-                                    ) {
-                                        Text(
-                                            text = keyContent,
-                                            fontSize = fontSizeSp.sp,
-                                            lineHeight = (fontSizeSp + 8).sp,
-                                            modifier = Modifier.padding(bottom = 32.dp)
+                                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .verticalScroll(textScrollState)
+                                                .padding(end = 16.dp)
+                                        ) {
+                                            Text(
+                                                text = keyContent,
+                                                fontSize = fontSizeSp.sp,
+                                                lineHeight = (fontSizeSp + 8).sp,
+                                                modifier = Modifier.padding(bottom = 32.dp)
+                                            )
+                                        }
+                                        StudyVerticalScrollbar(
+                                            adapter = rememberScrollbarAdapter(textScrollState),
+                                            modifier = Modifier.align(Alignment.CenterEnd)
                                         )
                                     }
                                 } else {
@@ -1730,32 +1806,63 @@ fun FurtherStudyView(
                                         initialPosition = { sessionState?.getSectionScrollPosition("$genBookSectionKey|paras") ?: SessionScrollPosition() },
                                         onSavePosition = { idx, off -> sessionState?.saveSectionLazyScroll("$genBookSectionKey|paras", idx, off) }
                                     )
+                                    val anchorToParagraphIndex = remember(paragraphs) {
+                                        buildMap<String, Int> {
+                                            paragraphs.forEachIndexed { pIdx, rp ->
+                                                rp.osisId?.takeIf { it.isNotBlank() }?.let { put(it, pIdx) }
+                                                rp.spans.forEach { span ->
+                                                    span.osisId?.takeIf { it.isNotBlank() }?.let { put(it, pIdx) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    var highlightedParagraphIndex by remember(selectedModule, activeKey, selectedKeyIndex) {
+                                        mutableStateOf<Int?>(null)
+                                    }
+                                    LaunchedEffect(highlightedParagraphIndex) {
+                                        if (highlightedParagraphIndex != null) {
+                                            kotlinx.coroutines.delay(2200.milliseconds)
+                                            highlightedParagraphIndex = null
+                                        }
+                                    }
 
-                                    SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                                        LazyColumn(
-                                            state = paragraphListState,
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentPadding = PaddingValues(bottom = 32.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            itemsIndexed(paragraphs, key = { index, _ -> index }) { index, paragraph ->
+                                    Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                                            LazyColumn(
+                                                state = paragraphListState,
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentPadding = PaddingValues(end = 16.dp, bottom = 32.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                itemsIndexed(paragraphs, key = { index, _ -> index }) { index, paragraph ->
+                                            val plainParagraph = paragraph.plainText
                                             val trackTitle = ttsService.buildParagraphTrackTitle(
                                                 sectionTitle = sectionTitle,
                                                 subtitle = moduleSubtitle,
                                                 paragraphIndex = index
                                             )
                                             ParagraphTtsRow(
-                                                paragraphText = paragraph,
+                                                richParagraph = paragraph,
                                                 fontSizeSp = fontSizeSp,
                                                 trackTitle = trackTitle,
                                                 ttsService = ttsService,
                                                 audioPlayer = audioPlayer,
+                                                isHighlighted = highlightedParagraphIndex == index,
+                                                onLinkClick = { targetId ->
+                                                    val targetIdx = anchorToParagraphIndex[targetId]
+                                                    if (targetIdx != null) {
+                                                        coroutineScope.launch {
+                                                            highlightedParagraphIndex = targetIdx
+                                                            paragraphListState.animateScrollToItem(targetIdx)
+                                                        }
+                                                    }
+                                                },
                                                 onReadParagraph = {
                                                     ttsService.readParagraph(
                                                         sectionTitle = sectionTitle,
                                                         subtitle = moduleSubtitle,
                                                         paragraphIndex = index,
-                                                        paragraphText = paragraph,
+                                                        paragraphText = plainParagraph,
                                                         player = audioPlayer
                                                     )
                                                 },
@@ -1764,13 +1871,18 @@ fun FurtherStudyView(
                                                         sectionTitle = sectionTitle,
                                                         subtitle = moduleSubtitle,
                                                         paragraphIndex = index,
-                                                        paragraphText = paragraph,
+                                                        paragraphText = plainParagraph,
                                                         player = audioPlayer
                                                     )
                                                 }
                                             )
                                         }
+                                            }
                                         }
+                                        StudyVerticalScrollbar(
+                                            adapter = rememberScrollbarAdapter(paragraphListState),
+                                            modifier = Modifier.align(Alignment.CenterEnd)
+                                        )
                                     }
                                 }
                             }
@@ -1815,6 +1927,34 @@ private fun ParagraphTtsRow(
     onQueueParagraph: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val asRich = remember(paragraphText) {
+        RichParagraph(spans = listOf(RichTextSpan(text = paragraphText)))
+    }
+    ParagraphTtsRow(
+        richParagraph = asRich,
+        fontSizeSp = fontSizeSp,
+        trackTitle = trackTitle,
+        ttsService = ttsService,
+        audioPlayer = audioPlayer,
+        onReadParagraph = onReadParagraph,
+        onQueueParagraph = onQueueParagraph,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun ParagraphTtsRow(
+    richParagraph: RichParagraph,
+    fontSizeSp: Int,
+    trackTitle: String,
+    ttsService: TtsService,
+    audioPlayer: AudioBiblePlayer,
+    isHighlighted: Boolean = false,
+    onLinkClick: (String) -> Unit = {},
+    onReadParagraph: () -> Unit,
+    onQueueParagraph: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val isSynthesizing by remember(trackTitle, ttsService) {
         derivedStateOf { ttsService.isSynthesizing && ttsService.currentReadingTitle == trackTitle }
     }
@@ -1827,17 +1967,57 @@ private fun ParagraphTtsRow(
     val isQueued by remember(trackTitle, audioPlayer) {
         derivedStateOf { audioPlayer.isTrackQueued(trackTitle) }
     }
-    val isSpeakable = remember(paragraphText) {
-        TtsTextCleaner.hasSpeakableText(paragraphText)
+    val plainText = richParagraph.plainText
+    val isSpeakable = remember(plainText) {
+        TtsTextCleaner.hasSpeakableText(plainText)
+    }
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val annotatedText = remember(richParagraph, fontSizeSp, primaryColor) {
+        buildAnnotatedString {
+            for (span in richParagraph.spans) {
+                val spanStyle = SpanStyle(
+                    fontWeight = if (span.isBold || richParagraph.isTitle) FontWeight.Bold else null,
+                    fontStyle = if (span.isItalic) FontStyle.Italic else null,
+                    textDecoration = if (span.isUnderline) TextDecoration.Underline else null,
+                    baselineShift = when {
+                        span.isSuperscript -> BaselineShift.Superscript
+                        span.isSubscript -> BaselineShift.Subscript
+                        else -> null
+                    },
+                    fontSize = if (span.isSuperscript || span.isSubscript) (fontSizeSp * 0.72f).sp else TextUnit.Unspecified
+                )
+                val targetId = span.linkTargetId
+                if (!targetId.isNullOrBlank()) {
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = targetId,
+                            styles = TextLinkStyles(
+                                style = spanStyle.copy(
+                                    color = primaryColor,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            ),
+                            linkInteractionListener = { onLinkClick(targetId) }
+                        )
+                    ) {
+                        append(span.text)
+                    }
+                } else {
+                    withStyle(spanStyle) {
+                        append(span.text)
+                    }
+                }
+            }
+        }
     }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(6.dp),
-        color = if (isActive || isSynthesizing) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
-        } else {
-            Color.Transparent
+        color = when {
+            isActive || isSynthesizing -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            isHighlighted -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f)
+            else -> Color.Transparent
         }
     ) {
         Row(
@@ -1849,7 +2029,7 @@ private fun ParagraphTtsRow(
         ) {
             Box(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = paragraphText,
+                    text = annotatedText,
                     fontSize = fontSizeSp.sp,
                     lineHeight = (fontSizeSp + 8).sp
                 )
@@ -2173,14 +2353,15 @@ private fun PassageCardContent(
                     initialPosition = { sessionState?.getSectionScrollPosition("$sectionKey|paras") ?: SessionScrollPosition() },
                     onSavePosition = { idx, off -> sessionState?.saveSectionLazyScroll("$sectionKey|paras", idx, off) }
                 )
-                SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                    LazyColumn(
-                        state = paragraphListState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        itemsIndexed(fullTextParagraphs, key = { index, _ -> index }) { index, paragraph ->
+                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            state = paragraphListState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(end = 16.dp, bottom = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            itemsIndexed(fullTextParagraphs, key = { index, _ -> index }) { index, paragraph ->
                         val trackTitle = ttsService.buildParagraphTrackTitle(
                             sectionTitle = sectionTitle,
                             subtitle = book.name,
@@ -2212,7 +2393,12 @@ private fun PassageCardContent(
                             }
                         )
                     }
+                        }
                     }
+                    StudyVerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(paragraphListState),
+                        modifier = Modifier.align(Alignment.CenterEnd)
+                    )
                 }
             } else {
                 val fallbackScrollState = rememberTrackedScrollState(
@@ -2220,16 +2406,23 @@ private fun PassageCardContent(
                     initialValue = { sessionState?.getSectionScrollPosition("$sectionKey|text")?.verticalScrollValue ?: 0 },
                     onSaveValue = { v -> sessionState?.saveSectionVerticalScroll("$sectionKey|text", v) }
                 )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(fallbackScrollState)
-                ) {
-                    Text(
-                        text = passage.fullText.ifBlank { "No text available for this passage." },
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp + 8).sp,
-                        modifier = Modifier.padding(bottom = 24.dp)
+                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(fallbackScrollState)
+                            .padding(end = 16.dp)
+                    ) {
+                        Text(
+                            text = passage.fullText.ifBlank { "No text available for this passage." },
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp + 8).sp,
+                            modifier = Modifier.padding(bottom = 24.dp)
+                        )
+                    }
+                    StudyVerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(fallbackScrollState),
+                        modifier = Modifier.align(Alignment.CenterEnd)
                     )
                 }
             }
@@ -2247,12 +2440,14 @@ private fun PassageCardContent(
                 }
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                itemsIndexed(displayedVerses, key = { idx, verse -> "${verse.verseNumber}_$idx" }) { _, verse ->
+            Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    itemsIndexed(displayedVerses, key = { idx, verse -> "${verse.verseNumber}_$idx" }) { _, verse ->
                     val verseParagraphs = remember(verse.text, book.bookCategory) {
                         if (book.bookCategory != BookCategory.BIBLE) {
                             TtsTextCleaner.splitIntoParagraphs(verse.text)
@@ -2361,9 +2556,33 @@ private fun PassageCardContent(
                         }
                     }
                 }
+                }
+                StudyVerticalScrollbar(
+                    adapter = rememberScrollbarAdapter(listState),
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                )
             }
         }
     }
+}
+
+@Composable
+private fun StudyVerticalScrollbar(
+    adapter: ScrollbarAdapter,
+    modifier: Modifier = Modifier
+) {
+    VerticalScrollbar(
+        adapter = adapter,
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(vertical = 4.dp, horizontal = 2.dp)
+            .testTag("further_study_text_scrollbar"),
+        style = defaultScrollbarStyle().copy(
+            thickness = 8.dp,
+            unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+            hoverColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+        )
+    )
 }
 
 @Composable
@@ -2452,6 +2671,221 @@ private fun InfoItem(label: String, value: String) {
     }
 }
 
+@Composable
+private fun FilterableModuleDropdownPopup(
+    expanded: Boolean,
+    books: List<Book>,
+    booksRevision: Any = books.size,
+    selectedBook: Book?,
+    anchorWidthPx: Int,
+    anchorHeightPx: Int,
+    manager: SwordManager,
+    emptyCategoryMessage: String,
+    onSelect: (Book) -> Unit,
+    onDismissRequest: () -> Unit
+) {
+    if (!expanded) return
+
+    val density = LocalDensity.current
+    var searchQuery by remember { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    val matchingBooks = remember(books, booksRevision, searchQuery) {
+        filterStudyModules(books, searchQuery)
+    }
+    val selectFirstMatch = {
+        val firstMatch = matchingBooks.firstOrNull()
+        if (firstMatch != null) {
+            onSelect(firstMatch)
+            onDismissRequest()
+        }
+    }
+
+    val popupWidth = with(density) { anchorWidthPx.toDp() }.coerceIn(380.dp, 560.dp)
+    val yOffset = if (anchorHeightPx > 0) {
+        anchorHeightPx + with(density) { 4.dp.roundToPx() }
+    } else {
+        with(density) { 58.dp.roundToPx() }
+    }
+
+    Popup(
+        alignment = Alignment.TopStart,
+        offset = IntOffset(0, yOffset),
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = true)
+    ) {
+        LaunchedEffect(Unit) {
+            withFrameNanos {}
+            runCatching { focusRequester.requestFocus() }
+        }
+        LaunchedEffect(searchQuery, booksRevision) {
+            withFrameNanos {}
+            if (matchingBooks.isNotEmpty()) {
+                if (searchQuery.isBlank() && selectedBook != null) {
+                    val selectedIdx = matchingBooks.indexOfFirst {
+                        it == selectedBook || it.initials.equals(selectedBook.initials, ignoreCase = true)
+                    }
+                    if (selectedIdx >= 0) {
+                        listState.scrollToItem((selectedIdx - 2).coerceAtLeast(0))
+                    }
+                } else {
+                    listState.scrollToItem(0)
+                }
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 3.dp,
+            shadowElevation = 8.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .width(popupWidth)
+                .heightIn(max = 460.dp)
+        ) {
+            Column {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Filter modules...", fontSize = 12.sp) },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            TextButton(
+                                onClick = { searchQuery = "" },
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Text("✕", fontSize = 12.sp)
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(
+                        onGo = { selectFirstMatch() },
+                        onDone = { selectFirstMatch() }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .focusRequester(focusRequester)
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown) {
+                                when (keyEvent.key) {
+                                    ComposeKey.Enter, ComposeKey.NumPadEnter -> {
+                                        selectFirstMatch()
+                                        true
+                                    }
+                                    ComposeKey.Escape -> {
+                                        onDismissRequest()
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                )
+
+                val countText = if (searchQuery.isBlank()) {
+                    "${books.size} ${if (books.size == 1) "module" else "modules"}"
+                } else {
+                    "${matchingBooks.size} of ${books.size} modules"
+                }
+                Text(
+                    text = countText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                )
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                if (matchingBooks.isEmpty()) {
+                    Text(
+                        text = if (books.isEmpty()) emptyCategoryMessage else "No matching modules",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = 10.dp)
+                        ) {
+                            itemsIndexed(
+                                items = matchingBooks,
+                                key = { idx, book -> "$idx|${book.initials}|${book.name}|${book.bookCategory.name}" }
+                            ) { _, book ->
+                                val isSelected = selectedBook != null && (
+                                    book == selectedBook ||
+                                        book.initials.equals(selectedBook.initials, ignoreCase = true)
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                            else Color.Transparent
+                                        )
+                                        .clickable {
+                                            onSelect(book)
+                                            onDismissRequest()
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = book.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                            else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${book.initials} • ${book.bookCategory.name} • ${manager.getBookLocationLabel(book)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        VerticalScrollbar(
+                            adapter = rememberScrollbarAdapter(listState),
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .fillMaxHeight()
+                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                            style = defaultScrollbarStyle().copy(
+                                thickness = 6.dp,
+                                unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                hoverColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun copyTextToClipboard(text: String) {
     try {
         val selection = StringSelection(text)
@@ -2463,11 +2897,20 @@ internal fun stripDuplicateLeadingTitleParagraph(
     paragraphs: List<String>,
     sectionTitle: String?
 ): List<String> {
+    return TtsTextCleaner.stripDuplicateLeadingTitleParagraphs(paragraphs, sectionTitle)
+}
+
+internal fun stripDuplicateLeadingRichTitleParagraph(
+    paragraphs: List<RichParagraph>,
+    sectionTitle: String?
+): List<RichParagraph> {
     if (paragraphs.size <= 1 || sectionTitle.isNullOrBlank()) return paragraphs
-    val normalizedTitle = WHITESPACE_COLLAPSE_REGEX.replace(sectionTitle.trim(), " ")
-    val normalizedFirst = WHITESPACE_COLLAPSE_REGEX.replace(paragraphs.first().trim(), " ")
-    return if (normalizedFirst.equals(normalizedTitle, ignoreCase = true)) {
-        paragraphs.drop(1)
+    val dropCount = TtsTextCleaner.countDuplicateLeadingTitleParagraphs(
+        paragraphs.map { it.plainText },
+        sectionTitle
+    )
+    return if (dropCount in 1 until paragraphs.size) {
+        paragraphs.drop(dropCount)
     } else {
         paragraphs
     }
@@ -2521,6 +2964,43 @@ internal fun <T> filterIndexedSections(
     return sections.withIndex().filter { (_, section) ->
         nameSelector(section).contains(trimmedQuery, ignoreCase = true)
     }
+}
+
+
+internal fun resolveFurtherStudyFallbackModule(
+    manager: SwordManager,
+    installedBooks: List<Book>
+): Book? {
+    val defaultBible = manager.selectedBible?.takeIf { candidate ->
+        installedBooks.any { it.initials.equals(candidate.initials, ignoreCase = true) }
+    }
+    return defaultBible ?: installedBooks.firstOrNull()
+}
+
+internal fun filterStudyModules(books: List<Book>, query: String): List<Book> {
+    if (query.isBlank()) return books
+    val q = query.trim()
+    return books.filter { b ->
+        b.name.contains(q, ignoreCase = true) ||
+            b.initials.contains(q, ignoreCase = true) ||
+            (b.language?.name?.contains(q, ignoreCase = true) == true) ||
+            b.bookCategory.name.replace('_', ' ').contains(q, ignoreCase = true)
+    }
+}
+
+internal fun keyTreeDepth(key: Key): Int {
+    var depth = 0
+    var prev: Key? = key
+    var parent = try { key.parent } catch (_: Exception) { null }
+    var guard = 0
+    while (parent != null && parent !== prev && guard < 16) {
+        if (parent.name.isNullOrBlank()) break
+        depth++
+        prev = parent
+        parent = try { parent.parent } catch (_: Exception) { null }
+        guard++
+    }
+    return depth
 }
 
 internal fun isAudioBibleAvailableForModule(

@@ -1,13 +1,16 @@
 package org.bible.reading.tts.ui
 
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.defaultScrollbarStyle
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -39,6 +42,7 @@ import org.bible.reading.ui.theme.AppearancePreferences
 import org.bible.reading.ui.theme.AppearanceSettingsContent
 import org.bible.reading.ui.theme.CustomThemeColors
 import org.bible.reading.ui.theme.FontCatalog
+import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
 fun TtsSettingsDialog(
@@ -189,8 +193,8 @@ fun TtsSettingsDialog(
                         } else if (hasAppearanceTab) {
                             AppearanceSettingsContent(
                                 preferences = appearancePreferences,
-                                onThemeModeChange = onThemeModeChange!!,
-                                onFontSelectionChange = onFontSelectionChange!!,
+                                onThemeModeChange = onThemeModeChange,
+                                onFontSelectionChange = onFontSelectionChange,
                                 onCustomThemeColorsChange = onCustomThemeColorsChange ?: { _, _ -> },
                                 onResetToDefaults = { onResetAppearance?.invoke() }
                             )
@@ -198,8 +202,8 @@ fun TtsSettingsDialog(
                         else -> if (hasAppearanceTab) {
                             AppearanceSettingsContent(
                                 preferences = appearancePreferences,
-                                onThemeModeChange = onThemeModeChange!!,
-                                onFontSelectionChange = onFontSelectionChange!!,
+                                onThemeModeChange = onThemeModeChange,
+                                onFontSelectionChange = onFontSelectionChange,
                                 onCustomThemeColorsChange = onCustomThemeColorsChange ?: { _, _ -> },
                                 onResetToDefaults = { onResetAppearance?.invoke() }
                             )
@@ -283,6 +287,15 @@ fun TtsSettingsDialog(
     }
 }
 
+private enum class VoiceListFilter(val label: String) {
+    ALL("All"),
+    ENGLISH("English"),
+    US("US"),
+    UK("UK"),
+    OTHER("Other"),
+    READY("Downloaded")
+}
+
 @Composable
 private fun TextToSpeechTabContent(
     ttsService: TtsService,
@@ -293,8 +306,23 @@ private fun TextToSpeechTabContent(
     val tabScope = rememberCoroutineScope()
     val prefs = ttsService.preferences
     val currentEngine = prefs.selectedEngine
-    val voices = remember(currentEngine) { TtsVoiceCatalog.getVoicesForEngine(currentEngine) }
+    var discoveredKokoroBinIds by remember { mutableStateOf<Set<String>?>(null) }
+    val catalogVoices = remember(currentEngine) { TtsVoiceCatalog.getVoicesForEngine(currentEngine) }
+    val voices = remember(currentEngine, catalogVoices, discoveredKokoroBinIds) {
+        if (currentEngine == TtsEngineType.KOKORO && !discoveredKokoroBinIds.isNullOrEmpty()) {
+            val knownIds = catalogVoices.mapTo(HashSet()) { it.id }
+            val extraVoices = discoveredKokoroBinIds!!
+                .filter { it !in knownIds }
+                .map { TtsVoiceCatalog.buildKokoroVoice(it) }
+            catalogVoices + extraVoices
+        } else {
+            catalogVoices
+        }
+    }
     val listState = rememberLazyListState()
+    val voiceListState = rememberLazyListState()
+    var voiceSearchQuery by remember(currentEngine) { mutableStateOf("") }
+    var voiceFilter by remember(currentEngine) { mutableStateOf(VoiceListFilter.ALL) }
 
     var readinessRevision by remember { mutableIntStateOf(0) }
     var piperInstalled by remember { mutableStateOf<Boolean?>(null) }
@@ -313,10 +341,11 @@ private fun TextToSpeechTabContent(
             when (currentEngine) {
                 TtsEngineType.PIPER -> {
                     val binReady = ttsService.piperManager.isBinaryInstalled()
-                    val map = voices.associate { voice ->
+                    val map = catalogVoices.associate { voice ->
                         voice.id to (binReady && ttsService.piperManager.isVoiceDownloaded(voice))
                     }
                     piperInstalled = binReady
+                    discoveredKokoroBinIds = null
                     voiceReadiness = map
                 }
                 TtsEngineType.KOKORO -> {
@@ -325,11 +354,20 @@ private fun TextToSpeechTabContent(
                         prefs.kokoroBinaryPath,
                         prefs.kokoroVoicesPath
                     )
+                    val binIds = ttsService.kokoroManager.listVoiceIdsFromBin(prefs.kokoroVoicesPath)
+                    discoveredKokoroBinIds = binIds
                     kokoroAvailable = avail
-                    voiceReadiness = voices.associate { it.id to avail }
+                    val allKokoroIds = buildList {
+                        catalogVoices.forEach { add(it.id) }
+                        binIds?.forEach { if (none { existing -> existing == it }) add(it) }
+                    }
+                    voiceReadiness = allKokoroIds.associateWith { id ->
+                        avail && (binIds == null || id in binIds)
+                    }
                 }
                 TtsEngineType.SYSTEM -> {
-                    voiceReadiness = voices.associate { it.id to true }
+                    discoveredKokoroBinIds = null
+                    voiceReadiness = catalogVoices.associate { it.id to true }
                 }
             }
         }
@@ -394,13 +432,6 @@ private fun TextToSpeechTabContent(
                 Spacer(Modifier.height(6.dp))
             }
 
-            if (currentEngine == TtsEngineType.KOKORO) {
-                item {
-                    KokoroConfigurationCard(ttsService)
-                    Spacer(Modifier.height(4.dp))
-                }
-            }
-
             // Voice List Header
             item {
                 Row(
@@ -409,7 +440,7 @@ private fun TextToSpeechTabContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Available Voices",
+                        text = "Voice Selection (${voices.size})",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
@@ -443,34 +474,232 @@ private fun TextToSpeechTabContent(
                 }
             }
 
-            items(voices) { voice ->
-                val isReady = voiceReadiness[voice.id] ?: (currentEngine == TtsEngineType.SYSTEM)
-                VoiceItemCard(
-                    voice = voice,
-                    isSelected = voice.id == prefs.selectedVoiceId,
-                    isReady = isReady,
-                    isDownloading = ttsService.isDownloading && ttsService.downloadingVoiceId == voice.id,
+            // Selected Voice Summary + always-accessible Test action
+            item {
+                val selectedVoice = voices.firstOrNull { it.id == prefs.selectedVoiceId } ?: voices.first()
+                val isSelectedReady = voiceReadiness[selectedVoice.id] ?: (currentEngine == TtsEngineType.SYSTEM)
+                SelectedVoiceCard(
+                    voice = selectedVoice,
+                    isReady = isSelectedReady,
+                    isDownloading = ttsService.isDownloading && ttsService.downloadingVoiceId == selectedVoice.id,
                     downloadProgress = ttsService.downloadProgress,
-                    onSelect = { ttsService.setVoice(voice.id) },
                     onDownload = {
-                        ttsService.downloadVoiceAsync(voice) {
+                        ttsService.downloadVoiceAsync(selectedVoice) {
                             readinessRevision++
                         }
                     },
                     onDelete = {
-                        if (voice.engineType == TtsEngineType.PIPER) {
+                        if (selectedVoice.engineType == TtsEngineType.PIPER) {
                             tabScope.launch {
                                 withContext(Dispatchers.IO) {
-                                    ttsService.piperManager.deleteVoice(voice)
+                                    ttsService.piperManager.deleteVoice(selectedVoice)
                                 }
                                 readinessRevision++
                             }
                         }
                     },
                     onTest = {
-                        ttsService.testVoice(voice, player)
+                        ttsService.testVoice(selectedVoice, player)
                     }
                 )
+            }
+
+            if (voices.size > 1) {
+                item {
+                    val filteredVoices = remember(voices, voiceSearchQuery, voiceFilter, voiceReadiness) {
+                        val q = voiceSearchQuery.trim().lowercase()
+                        voices.filter { v ->
+                            val matchesFilter = when (voiceFilter) {
+                                VoiceListFilter.ALL -> true
+                                VoiceListFilter.ENGLISH -> v.language.startsWith("en-", ignoreCase = true)
+                                VoiceListFilter.US -> v.language.equals("en-US", ignoreCase = true)
+                                VoiceListFilter.UK -> v.language.equals("en-GB", ignoreCase = true)
+                                VoiceListFilter.OTHER -> !v.language.startsWith("en-", ignoreCase = true)
+                                VoiceListFilter.READY -> voiceReadiness[v.id] == true
+                            }
+                            val matchesQuery = q.isEmpty() ||
+                                v.name.lowercase().contains(q) ||
+                                v.displayName.lowercase().contains(q) ||
+                                v.id.lowercase().contains(q) ||
+                                v.language.lowercase().contains(q) ||
+                                v.gender.lowercase().contains(q) ||
+                                v.description.lowercase().contains(q)
+                            matchesFilter && matchesQuery
+                        }
+                    }
+
+                    val filterOptions = remember(currentEngine, voices, voiceReadiness) {
+                        val usCount = voices.count { it.language.equals("en-US", ignoreCase = true) }
+                        val ukCount = voices.count { it.language.equals("en-GB", ignoreCase = true) }
+                        val enCount = voices.count { it.language.startsWith("en-", ignoreCase = true) }
+                        val otherCount = voices.count { !it.language.startsWith("en-", ignoreCase = true) }
+                        val readyCount = voices.count { voiceReadiness[it.id] == true }
+                        buildList {
+                            add(VoiceListFilter.ALL to voices.size)
+                            if (enCount > 0) add(VoiceListFilter.ENGLISH to enCount)
+                            if (usCount > 0) add(VoiceListFilter.US to usCount)
+                            if (ukCount > 0) add(VoiceListFilter.UK to ukCount)
+                            if (otherCount > 0) add(VoiceListFilter.OTHER to otherCount)
+                            if (currentEngine == TtsEngineType.PIPER) add(VoiceListFilter.READY to readyCount)
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Search box + visible count
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = voiceSearchQuery,
+                                    onValueChange = { voiceSearchQuery = it },
+                                    placeholder = {
+                                        Text(
+                                            "Search ${voices.size} voices by name, language, or accent...",
+                                            fontSize = 12.sp
+                                        )
+                                    },
+                                    singleLine = true,
+                                    trailingIcon = if (voiceSearchQuery.isNotEmpty()) {
+                                        {
+                                            IconButton(onClick = { voiceSearchQuery = "" }) {
+                                                Text("✕", fontSize = 12.sp)
+                                            }
+                                        }
+                                    } else null,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${filteredVoices.size} of ${voices.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            // Language / status filter pills
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                filterOptions.forEach { (filter, count) ->
+                                    val selected = voiceFilter == filter
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                        },
+                                        border = if (selected) {
+                                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                                        } else null,
+                                        modifier = Modifier.clickable { voiceFilter = filter }
+                                    ) {
+                                        Text(
+                                            text = "${filter.label} ($count)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Scrollable voice options list
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(235.dp)
+                            ) {
+                                if (filteredVoices.isEmpty()) {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = "No voices match your filter.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        TextButton(onClick = {
+                                            voiceSearchQuery = ""
+                                            voiceFilter = VoiceListFilter.ALL
+                                        }) {
+                                            Text("Reset Filters", fontSize = 12.sp)
+                                        }
+                                    }
+                                } else {
+                                    LazyColumn(
+                                        state = voiceListState,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(end = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        items(filteredVoices, key = { it.id }) { voice ->
+                                            val isReady = voiceReadiness[voice.id] ?: (currentEngine == TtsEngineType.SYSTEM)
+                                            VoiceListRow(
+                                                voice = voice,
+                                                isSelected = voice.id == prefs.selectedVoiceId,
+                                                isReady = isReady,
+                                                isDownloading = ttsService.isDownloading && ttsService.downloadingVoiceId == voice.id,
+                                                downloadProgress = ttsService.downloadProgress,
+                                                onSelect = { ttsService.setVoice(voice.id) },
+                                                onDownload = {
+                                                    ttsService.downloadVoiceAsync(voice) {
+                                                        readinessRevision++
+                                                    }
+                                                },
+                                                onTest = {
+                                                    ttsService.setVoice(voice.id)
+                                                    ttsService.testVoice(voice, player)
+                                                }
+                                            )
+                                        }
+                                    }
+                                    VerticalScrollbar(
+                                        adapter = rememberScrollbarAdapter(voiceListState),
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .fillMaxHeight()
+                                            .padding(vertical = 2.dp),
+                                        style = defaultScrollbarStyle().copy(
+                                            thickness = 8.dp,
+                                            unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                            hoverColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (currentEngine == TtsEngineType.KOKORO) {
+                item {
+                    Spacer(Modifier.height(4.dp))
+                    KokoroConfigurationCard(ttsService)
+                }
             }
 
             // Speech Rate & Cache Settings (below TTS engine specific settings)
@@ -527,19 +756,19 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
 
     LaunchedEffect(pythonPathDraft) {
         if (pythonPathDraft.trim() != prefs.kokoroPythonPath) {
-            delay(350L)
+            delay(350L.milliseconds)
             ttsService.setKokoroPythonPath(pythonPathDraft)
         }
     }
     LaunchedEffect(binaryPathDraft) {
         if (binaryPathDraft.trim() != prefs.kokoroBinaryPath) {
-            delay(350L)
+            delay(350L.milliseconds)
             ttsService.setKokoroBinaryPath(binaryPathDraft)
         }
     }
     LaunchedEffect(voicesPathDraft) {
         if (voicesPathDraft.trim() != prefs.kokoroVoicesPath) {
-            delay(350L)
+            delay(350L.milliseconds)
             ttsService.setKokoroVoicesPath(voicesPathDraft)
         }
     }
@@ -790,7 +1019,145 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
 }
 
 @Composable
-private fun VoiceItemCard(
+private fun SelectedVoiceCard(
+    voice: TtsVoice,
+    isReady: Boolean,
+    isDownloading: Boolean,
+    downloadProgress: Float,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit,
+    onTest: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+        ),
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f).padding(end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = "SELECTED",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                    Text(
+                        text = voice.displayName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isReady) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = "READY",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                val meta = buildList {
+                    add(voice.language)
+                    add(voice.gender)
+                    if (voice.engineType == TtsEngineType.PIPER) {
+                        add(voice.quality)
+                        add("${voice.sizeMb.toInt()} MB")
+                    }
+                }.joinToString(" • ")
+                Text(
+                    text = "$meta — ${voice.description}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (isDownloading) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.width(74.dp)
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "${(downloadProgress * 100).toInt()}%",
+                            fontSize = 10.sp
+                        )
+                    }
+                } else {
+                    if (voice.engineType == TtsEngineType.PIPER) {
+                        if (!isReady) {
+                            OutlinedButton(
+                                onClick = onDownload,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("📥 ${voice.sizeMb.toInt()}MB", fontSize = 11.sp)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onDelete,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("🗑", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = onTest,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("▶ Test", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceListRow(
     voice: TtsVoice,
     isSelected: Boolean,
     isReady: Boolean,
@@ -798,104 +1165,129 @@ private fun VoiceItemCard(
     downloadProgress: Float,
     onSelect: () -> Unit,
     onDownload: () -> Unit,
-    onDelete: () -> Unit,
     onTest: () -> Unit
 ) {
-    Card(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onSelect() },
-        colors = CardDefaults.cardColors(
-            containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
-            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-        ),
-        shape = RoundedCornerShape(10.dp)
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+        },
+        border = if (isSelected) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        } else {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        },
+        shape = RoundedCornerShape(8.dp)
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    RadioButton(
-                        selected = isSelected,
-                        onClick = onSelect
-                    )
-                    Column {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = voice.displayName,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (isReady) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shape = RoundedCornerShape(4.dp)
-                                ) {
-                                    Text(
-                                        text = "READY",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                                    )
-                                }
+                RadioButton(
+                    selected = isSelected,
+                    onClick = onSelect,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = voice.name,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        val subtitleTags = buildList {
+                            add(voice.language)
+                            add(voice.gender)
+                            if (voice.engineType == TtsEngineType.PIPER) {
+                                add(voice.quality)
+                            }
+                        }.joinToString(" • ")
+                        Text(
+                            text = subtitleTags,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (isReady) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = "READY",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
                             }
                         }
+                    }
+                    Text(
+                        text = voice.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (isDownloading) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.width(56.dp)
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         Text(
-                            text = voice.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "${(downloadProgress * 100).toInt()}%",
+                            fontSize = 9.sp
                         )
                     }
-                }
-
-                // Action buttons on right
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (isDownloading) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.width(70.dp)
-                        ) {
-                            LinearProgressIndicator(
-                                progress = { downloadProgress },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(
-                                text = "${(downloadProgress * 100).toInt()}%",
-                                fontSize = 10.sp
-                            )
-                        }
-                    } else if (!isReady && voice.engineType == TtsEngineType.PIPER) {
-                        OutlinedButton(
-                            onClick = onDownload,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("📥 ${voice.sizeMb.toInt()}MB", fontSize = 11.sp)
-                        }
-                    } else if (isReady) {
-                        OutlinedButton(
-                            onClick = onTest,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("▶ Test", fontSize = 11.sp)
-                        }
+                } else if (!isReady && voice.engineType == TtsEngineType.PIPER) {
+                    OutlinedButton(
+                        onClick = onDownload,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(26.dp)
+                    ) {
+                        Text("📥 ${voice.sizeMb.toInt()}MB", fontSize = 10.sp)
+                    }
+                } else if (isReady) {
+                    OutlinedButton(
+                        onClick = onTest,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(26.dp)
+                    ) {
+                        Text("▶", fontSize = 10.sp)
                     }
                 }
             }

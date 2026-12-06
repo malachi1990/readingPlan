@@ -16,6 +16,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.bible.reading.diagnostics.UiDiagnostics
 import org.bible.reading.audio.model.AudioTrack
 import org.bible.reading.audio.player.AudioBiblePlayer
 import org.bible.reading.jsword.ChapterPassage
@@ -128,6 +129,10 @@ class TtsService(
     }
 
     fun getActiveVoice(): TtsVoice {
+        TtsVoiceCatalog.findVoiceOrNull(preferences.selectedVoiceId)?.let { return it }
+        if (preferences.selectedEngine == TtsEngineType.KOKORO && preferences.selectedVoiceId.isNotBlank()) {
+            return TtsVoiceCatalog.buildKokoroVoice(preferences.selectedVoiceId)
+        }
         return TtsVoiceCatalog.findVoice(preferences.selectedVoiceId)
     }
 
@@ -205,9 +210,10 @@ class TtsService(
      */
     suspend fun synthesizeAudio(
         textToSpeak: String,
-        trackTitle: String
+        trackTitle: String,
+        voiceOverride: TtsVoice? = null
     ): Result<File> = withContext(Dispatchers.IO) {
-        val voice = getActiveVoice()
+        val voice = voiceOverride ?: getActiveVoice()
         val speed = preferences.speechRate
         val silence = preferences.sentenceSilence
 
@@ -714,7 +720,8 @@ class TtsService(
             subtitle = "Voice Preview",
             textProvider = { sampleText },
             emptyMessage = null,
-            player = player
+            player = player,
+            voiceOverride = voice
         )
     }
 
@@ -769,8 +776,13 @@ class TtsService(
         subtitle: String,
         textProvider: () -> String,
         emptyMessage: String?,
-        player: AudioBiblePlayer
+        player: AudioBiblePlayer,
+        voiceOverride: TtsVoice? = null
     ) {
+        UiDiagnostics.event("tts") {
+            "startReadingTrack title=\"$title\" engine=${preferences.selectedEngine} " +
+                "(player: playing=${player.isPlaying} paused=${player.isPaused} track=\"${player.currentTrack?.title}\")"
+        }
         activeJob?.cancel()
         activeJob = scope.launch {
             isSynthesizing = true
@@ -783,7 +795,7 @@ class TtsService(
                     emptyMessage?.let { statusMessage = it }
                     return@launch
                 }
-                val res = synthesizeAudio(text, title)
+                val res = synthesizeAudio(text, title, voiceOverride = voiceOverride)
                 if (res.isSuccess) {
                     val file = res.getOrThrow()
                     val durationMs = computeDurationMs(file)
@@ -793,10 +805,14 @@ class TtsService(
                         subtitle = subtitle,
                         durationMs = durationMs
                     )
+                    UiDiagnostics.event("tts") {
+                        "synthesized title=\"$title\" file=${file.name} durationMs=$durationMs -> playTrack"
+                    }
                     player.playTrack(track)
                     statusMessage = null
                 } else {
                     val err = res.exceptionOrNull()?.message ?: "Unknown error"
+                    UiDiagnostics.event("tts") { "synthesis failed title=\"$title\": $err" }
                     statusMessage = "TTS error: $err"
                 }
             } catch (ce: CancellationException) {
@@ -805,11 +821,13 @@ class TtsService(
                 statusMessage = "TTS error: ${e.message}"
             } finally {
                 isSynthesizing = false
+                UiDiagnostics.event("tts") { "synthesis finished title=\"$title\"" }
             }
         }
     }
 
     fun stopReading(player: AudioBiblePlayer) {
+        UiDiagnostics.event("tts") { "stopReading" }
         activeJob?.cancel()
         activeJob = null
         cancelAllQueueJobs()

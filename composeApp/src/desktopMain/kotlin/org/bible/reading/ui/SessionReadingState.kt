@@ -66,6 +66,7 @@ class SessionReadingState {
     var furtherStudyFontSizeSp: Int = 16
     var furtherStudyGenBookSearchQuery: String = ""
     var furtherStudyListenMode: BibleChapterListenMode = BibleChapterListenMode.TEXT_TO_SPEECH
+    var furtherStudyLastHandledUninstallRevision: Long = 0L
 
     private val furtherStudyModulePositions = boundedLruMap<String, FurtherStudyModulePosition>()
     private val furtherStudyScrollPositions = boundedLruMap<String, SessionScrollPosition>()

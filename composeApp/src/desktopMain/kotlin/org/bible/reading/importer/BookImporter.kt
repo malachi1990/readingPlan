@@ -1,6 +1,7 @@
 package org.bible.reading.importer
 
 import org.bible.reading.importer.epub.EpubImporter
+import org.bible.reading.importer.mobi.MobiImporter
 import org.bible.reading.importer.model.ImportedBook
 import org.bible.reading.importer.pdf.PdfImporter
 import java.io.File
@@ -40,6 +41,7 @@ object BookImportRegistry {
         // Register default built-in format importers
         register(EpubImporter())
         register(PdfImporter())
+        register(MobiImporter())
     }
 
     fun register(importer: BookImporter) {

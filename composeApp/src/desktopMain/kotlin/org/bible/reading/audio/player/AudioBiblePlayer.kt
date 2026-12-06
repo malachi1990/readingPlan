@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.bible.reading.audio.model.AudioTrack
+import org.bible.reading.diagnostics.UiDiagnostics
 import kotlin.math.roundToInt
 
 /**
@@ -61,6 +62,17 @@ class AudioBiblePlayer(
 
     var onPlaybackSpeedChanged: ((Float) -> Unit)? = null
 
+    /**
+     * Guards every operation that creates, replaces or stops an [AudioStreamSession].
+     *
+     * Track changes arrive from several threads at once: the UI thread (clicks), TTS synthesis
+     * on a background dispatcher ([playTrack]), and session-completion callbacks. Without
+     * serialisation two callers can both create a session and the second overwrites
+     * [activeSession], leaking the first one, which keeps playing with nothing able to stop it
+     * (heard as two tracks playing simultaneously). The monitor is reentrant so public methods
+     * can call each other freely.
+     */
+    private val lock = Any()
     private var activeSession: AudioStreamSession? = null
     private var progressJob: Job? = null
 
@@ -69,13 +81,19 @@ class AudioBiblePlayer(
     }
 
     fun playTracks(tracks: List<AudioTrack>, startIndex: Int = 0) {
-        if (tracks.isEmpty()) return
-        stop()
+        synchronized(lock) {
+            if (tracks.isEmpty()) return
+            UiDiagnostics.event("player") {
+                "playTracks count=${tracks.size} start=$startIndex first=\"${tracks.firstOrNull()?.title}\" " +
+                    "(currently playing=\"${currentTrack?.title}\" isPlaying=$isPlaying isPaused=$isPaused)"
+            }
+            stop()
 
-        playlist.clear()
-        playlist.addAll(tracks)
-        currentTrackIndex = startIndex.coerceIn(tracks.indices)
-        startCurrentTrack()
+            playlist.clear()
+            playlist.addAll(tracks)
+            currentTrackIndex = startIndex.coerceIn(tracks.indices)
+            startCurrentTrack()
+        }
     }
 
     /**
@@ -83,10 +101,12 @@ class AudioBiblePlayer(
      * If nothing is currently playing or paused, starts playing it immediately.
      */
     fun enqueueTrack(track: AudioTrack) {
-        playlist.add(track)
-        if (currentTrack == null && !isPlaying && !isPaused) {
-            currentTrackIndex = playlist.lastIndex
-            startCurrentTrack()
+        synchronized(lock) {
+            playlist.add(track)
+            if (currentTrack == null && !isPlaying && !isPaused) {
+                currentTrackIndex = playlist.lastIndex
+                startCurrentTrack()
+            }
         }
     }
 
@@ -95,13 +115,15 @@ class AudioBiblePlayer(
      * If nothing is currently playing or paused, starts playing the first newly enqueued track.
      */
     fun enqueueTracks(tracks: List<AudioTrack>) {
-        if (tracks.isEmpty()) return
-        val wasIdle = currentTrack == null && !isPlaying && !isPaused
-        val startIndex = if (wasIdle) playlist.size else currentTrackIndex
-        playlist.addAll(tracks)
-        if (wasIdle) {
-            currentTrackIndex = startIndex.coerceIn(playlist.indices)
-            startCurrentTrack()
+        synchronized(lock) {
+            if (tracks.isEmpty()) return
+            val wasIdle = currentTrack == null && !isPlaying && !isPaused
+            val startIndex = if (wasIdle) playlist.size else currentTrackIndex
+            playlist.addAll(tracks)
+            if (wasIdle) {
+                currentTrackIndex = startIndex.coerceIn(playlist.indices)
+                startCurrentTrack()
+            }
         }
     }
 
@@ -109,22 +131,24 @@ class AudioBiblePlayer(
      * Removes a track from the playlist at the given index.
      */
     fun removeTrack(index: Int) {
-        if (index !in playlist.indices) return
-        if (index == currentTrackIndex) {
-            if (playlist.size == 1) {
-                stop()
-                playlist.clear()
+        synchronized(lock) {
+            if (index !in playlist.indices) return
+            if (index == currentTrackIndex) {
+                if (playlist.size == 1) {
+                    stop()
+                    playlist.clear()
+                } else {
+                    nextTrack()
+                    playlist.removeAt(index)
+                    if (currentTrackIndex > index) {
+                        currentTrackIndex--
+                    }
+                }
             } else {
-                nextTrack()
                 playlist.removeAt(index)
                 if (currentTrackIndex > index) {
                     currentTrackIndex--
                 }
-            }
-        } else {
-            playlist.removeAt(index)
-            if (currentTrackIndex > index) {
-                currentTrackIndex--
             }
         }
     }
@@ -133,97 +157,133 @@ class AudioBiblePlayer(
      * Clears all tracks from the playlist and stops playback.
      */
     fun clearPlaylist() {
-        stop()
-        playlist.clear()
-        currentTrackIndex = 0
+        synchronized(lock) {
+            stop()
+            playlist.clear()
+            currentTrackIndex = 0
+        }
     }
 
     private fun startCurrentTrack() {
-        if (playlist.isEmpty() || currentTrackIndex !in playlist.indices) return
-        val track = playlist[currentTrackIndex]
-        currentTrack = track
-        errorMessage = null
-        currentPositionMs = 0L
+        synchronized(lock) {
+            if (playlist.isEmpty() || currentTrackIndex !in playlist.indices) return
+            val track = playlist[currentTrackIndex]
+            currentTrack = track
+            errorMessage = null
+            currentPositionMs = 0L
 
-        val codec = AudioCodecRegistry.findCodec(track.file)
-        if (codec == null) {
-            errorMessage = "Unsupported audio format for file: ${track.file.name}"
-            return
-        }
-
-        try {
-            val session = codec.createSession(track.file)
-            session.setVolume(volume)
-            session.setPlaybackSpeed(playbackSpeed)
-            session.setOnCompletionListener {
-                scope.launch {
-                    if (activeSession === session) {
-                        handleTrackCompletion()
-                    }
-                }
-            }
-            session.setOnErrorListener { err ->
-                scope.launch {
-                    if (activeSession === session) {
-                        errorMessage = "Audio playback error: ${err.message}"
-                        isPlaying = false
-                        isPaused = false
-                    }
-                }
+            val codec = AudioCodecRegistry.findCodec(track.file)
+            if (codec == null) {
+                errorMessage = "Unsupported audio format for file: ${track.file.name}"
+                UiDiagnostics.event("player") { "no codec for ${track.file.name}" }
+                return
             }
 
-            activeSession = session
-            session.play()
-            isPlaying = true
-            isPaused = false
-            durationMs = if (session.durationMs > 0) session.durationMs else track.durationMs
+            try {
+                val session = codec.createSession(track.file)
+                session.setVolume(volume)
+                session.setPlaybackSpeed(playbackSpeed)
+                session.setOnCompletionListener {
+                    scope.launch {
+                        synchronized(lock) {
+                            val owns = activeSession === session
+                            UiDiagnostics.event("player") {
+                                "session completed track=\"${track.title}\" ownsActiveSession=$owns"
+                            }
+                            if (owns) {
+                                handleTrackCompletion()
+                            }
+                        }
+                    }
+                }
+                session.setOnErrorListener { err ->
+                    scope.launch {
+                        synchronized(lock) {
+                            UiDiagnostics.event("player") {
+                                "session error track=\"${track.title}\" err=$err ownsActiveSession=${activeSession === session}"
+                            }
+                            if (activeSession === session) {
+                                errorMessage = "Audio playback error: ${err.message}"
+                                isPlaying = false
+                                isPaused = false
+                            }
+                        }
+                    }
+                }
 
-            startProgressPolling()
-        } catch (e: Exception) {
-            errorMessage = "Failed to start audio playback: ${e.message}"
-            isPlaying = false
-            isPaused = false
+                val replaced = activeSession
+                activeSession = session
+                UiDiagnostics.event("player") {
+                    "start track=\"${track.title}\" index=$currentTrackIndex/${playlist.size} file=${track.file.name} " +
+                        "codec=${codec.name} session=@${System.identityHashCode(session).toString(16)} " +
+                        "replacedLiveSession=${replaced != null}"
+                }
+                session.play()
+                isPlaying = true
+                isPaused = false
+                durationMs = if (session.durationMs > 0) session.durationMs else track.durationMs
+
+                startProgressPolling()
+            } catch (e: Exception) {
+                errorMessage = "Failed to start audio playback: ${e.message}"
+                UiDiagnostics.event("player") { "start failed: ${e.stackTraceToString().take(1500)}" }
+                isPlaying = false
+                isPaused = false
+            }
         }
     }
 
     fun togglePlayPause() {
-        if (isPaused) {
-            resume()
-        } else if (isPlaying) {
-            pause()
-        } else if (currentTrack != null) {
-            startCurrentTrack()
+        synchronized(lock) {
+            if (isPaused) {
+                resume()
+            } else if (isPlaying) {
+                pause()
+            } else if (currentTrack != null) {
+                startCurrentTrack()
+            }
         }
     }
 
     fun pause() {
-        activeSession?.pause()
-        isPaused = true
-        progressJob?.cancel()
-        progressJob = null
+        synchronized(lock) {
+            UiDiagnostics.event("player") { "pause (track=\"${currentTrack?.title}\", hasSession=${activeSession != null})" }
+            activeSession?.pause()
+            isPaused = true
+            progressJob?.cancel()
+            progressJob = null
+        }
     }
 
     fun resume() {
-        activeSession?.resume()
-        isPaused = false
-        if (isPlaying) {
-            startProgressPolling()
+        synchronized(lock) {
+            UiDiagnostics.event("player") { "resume (track=\"${currentTrack?.title}\", hasSession=${activeSession != null})" }
+            activeSession?.resume()
+            isPaused = false
+            if (isPlaying) {
+                startProgressPolling()
+            }
         }
     }
 
     fun stop() {
-        progressJob?.cancel()
-        progressJob = null
-        val sessionToStop = activeSession
-        activeSession = null
-        try {
-            sessionToStop?.stop()
-            sessionToStop?.release()
-        } catch (_: Exception) {}
-        isPlaying = false
-        isPaused = false
-        currentPositionMs = 0L
-        currentTrack = null
+        synchronized(lock) {
+            progressJob?.cancel()
+            progressJob = null
+            val sessionToStop = activeSession
+            activeSession = null
+            UiDiagnostics.event("player") {
+                "stop (track=\"${currentTrack?.title}\", hadSession=${sessionToStop != null})"
+            }
+            try {
+                sessionToStop?.stop()
+                sessionToStop?.release()
+            } catch (_: Exception) {}
+            isPlaying = false
+            isPaused = false
+            currentPositionMs = 0L
+            currentTrack = null
+        }
     }
 
     /**
@@ -234,10 +294,12 @@ class AudioBiblePlayer(
     }
 
     fun seekTo(positionMs: Long) {
-        val maxDuration = if (durationMs > 0) durationMs else Long.MAX_VALUE
-        val target = positionMs.coerceIn(0L, maxDuration)
-        currentPositionMs = target
-        activeSession?.seekTo(target)
+        synchronized(lock) {
+            val maxDuration = if (durationMs > 0) durationMs else Long.MAX_VALUE
+            val target = positionMs.coerceIn(0L, maxDuration)
+            currentPositionMs = target
+            activeSession?.seekTo(target)
+        }
     }
 
     /**
@@ -262,20 +324,24 @@ class AudioBiblePlayer(
     }
 
     fun setVolumeLevel(newVolume: Float) {
-        volume = newVolume.coerceIn(0f, 1f)
-        activeSession?.setVolume(volume)
+        synchronized(lock) {
+            volume = newVolume.coerceIn(0f, 1f)
+            activeSession?.setVolume(volume)
+        }
     }
 
     /**
      * Sets playback speed within [0.25x, 2.00x], snapped to exact 0.05x (5%) increments.
      */
     fun setPlaybackSpeed(newSpeed: Float) {
-        val normalized = normalizePlaybackSpeed(newSpeed)
-        val changed = normalized != playbackSpeedState
-        playbackSpeedState = normalized
-        activeSession?.setPlaybackSpeed(normalized)
-        if (changed) {
-            onPlaybackSpeedChanged?.invoke(normalized)
+        synchronized(lock) {
+            val normalized = normalizePlaybackSpeed(newSpeed)
+            val changed = normalized != playbackSpeedState
+            playbackSpeedState = normalized
+            activeSession?.setPlaybackSpeed(normalized)
+            if (changed) {
+                onPlaybackSpeedChanged?.invoke(normalized)
+            }
         }
     }
 
@@ -305,25 +371,31 @@ class AudioBiblePlayer(
     }
 
     fun nextTrack() {
-        if (playlist.isEmpty()) return
-        if (currentTrackIndex < playlist.lastIndex) {
-            stop()
-            currentTrackIndex++
-            startCurrentTrack()
-        } else {
-            stop()
+        synchronized(lock) {
+            UiDiagnostics.event("player") { "nextTrack (index=$currentTrackIndex/${playlist.size})" }
+            if (playlist.isEmpty()) return
+            if (currentTrackIndex < playlist.lastIndex) {
+                stop()
+                currentTrackIndex++
+                startCurrentTrack()
+            } else {
+                stop()
+            }
         }
     }
 
     fun previousTrack() {
-        if (playlist.isEmpty()) return
-        if (currentPositionMs > 3000L) {
-            // Restart current track if played more than 3 seconds
-            seekTo(0L)
-        } else if (currentTrackIndex > 0) {
-            stop()
-            currentTrackIndex--
-            startCurrentTrack()
+        synchronized(lock) {
+            UiDiagnostics.event("player") { "previousTrack (index=$currentTrackIndex/${playlist.size}, pos=${currentPositionMs}ms)" }
+            if (playlist.isEmpty()) return
+            if (currentPositionMs > 3000L) {
+                // Restart current track if played more than 3 seconds
+                seekTo(0L)
+            } else if (currentTrackIndex > 0) {
+                stop()
+                currentTrackIndex--
+                startCurrentTrack()
+            }
         }
     }
 
@@ -349,10 +421,12 @@ class AudioBiblePlayer(
     }
 
     private fun handleTrackCompletion() {
-        if (autoPlayNext && currentTrackIndex < playlist.lastIndex) {
-            nextTrack()
-        } else {
-            stop()
+        synchronized(lock) {
+            if (autoPlayNext && currentTrackIndex < playlist.lastIndex) {
+                nextTrack()
+            } else {
+                stop()
+            }
         }
     }
 
@@ -372,9 +446,11 @@ class AudioBiblePlayer(
     }
 
     fun release() {
-        stop()
-        if (ownsScope) {
-            scope.cancel()
+        synchronized(lock) {
+            stop()
+            if (ownsScope) {
+                scope.cancel()
+            }
         }
     }
 }

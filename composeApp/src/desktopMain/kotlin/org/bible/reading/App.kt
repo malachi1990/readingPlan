@@ -34,6 +34,8 @@ import org.bible.reading.ui.DownloadBibleDialog
 import org.bible.reading.ui.FurtherStudyView
 import org.bible.reading.notes.ui.ManageNotesView
 import org.bible.reading.audio.ui.AudioPlayerBar
+import org.bible.reading.diagnostics.UiDiagnostics
+import org.bible.reading.diagnostics.uiDiagnostics
 import org.bible.reading.tts.ui.TtsSettingsDialog
 import org.bible.reading.ui.ImportQueueStatusChip
 import org.bible.reading.ui.MainAppTab
@@ -59,7 +61,7 @@ fun App(state: PlanState = remember { PlanState() }) {
         customColors = state.appearancePreferences.customColors
     ) {
         Surface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().uiDiagnostics("root"),
             color = MaterialTheme.colorScheme.background
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -85,7 +87,10 @@ fun App(state: PlanState = remember { PlanState() }) {
                             MainAppTab.entries.forEach { tab ->
                                 Tab(
                                     selected = state.currentTab == tab,
-                                    onClick = { state.currentTab = tab },
+                                    onClick = {
+                                        UiDiagnostics.event("ui") { "tab click: $tab" }
+                                        state.currentTab = tab
+                                    },
                                     text = {
                                         Text(
                                             text = tab.title,
@@ -195,6 +200,7 @@ fun App(state: PlanState = remember { PlanState() }) {
                 if (globalAudioPlayer.currentTrack != null || state.ttsService.isSynthesizing) {
                     AudioPlayerBar(
                         player = globalAudioPlayer,
+                        modifier = Modifier.uiDiagnostics("audio-bar"),
                         isSynthesizing = state.ttsService.isSynthesizing,
                         synthesizingTitle = state.ttsService.currentReadingTitle,
                         onCancelSynthesis = { state.ttsService.stopReading(globalAudioPlayer) }

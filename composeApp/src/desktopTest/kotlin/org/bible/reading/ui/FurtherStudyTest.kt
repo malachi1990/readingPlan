@@ -1,22 +1,41 @@
 package org.bible.reading.ui
 
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsOwner
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.input.key.Key as ComposeKey
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.NativeClipboard
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.Density
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.bible.reading.audio.service.AudioBibleService
 import org.bible.reading.dto.Reading
+import org.bible.reading.importer.model.ImportedBook
+import org.bible.reading.importer.model.ImportedBookMetadata
+import org.bible.reading.importer.model.ImportedChapter
+import org.bible.reading.importer.sword.SwordGenBookWriter
 import org.bible.reading.jsword.ChapterPassage
 import org.bible.reading.jsword.ModuleBook
+import org.bible.reading.jsword.RichParagraph
+import org.bible.reading.jsword.RichTextSpan
 import org.bible.reading.jsword.SwordManager
 import org.bible.reading.notes.NotesRepository
 import org.bible.reading.tts.TtsService
@@ -28,6 +47,7 @@ import org.crosswire.jsword.book.basic.DefaultBookMetaData
 import org.crosswire.jsword.book.filter.SourceFilter
 import org.crosswire.jsword.book.sword.SwordBookDriver
 import org.crosswire.jsword.book.sword.processing.RawTextToXmlProcessor
+import org.crosswire.jsword.passage.DefaultKeyList
 import org.crosswire.jsword.passage.Key
 import org.crosswire.jsword.passage.PassageKeyFactory
 import org.crosswire.jsword.versification.BibleBook
@@ -284,6 +304,23 @@ class FurtherStudyTest {
         // Preserve single-paragraph content even if it matches the title
         val single = listOf("Preface")
         assertEquals(single, stripDuplicateLeadingTitleParagraph(single, "Preface"))
+
+        val flavelParas = listOf(
+            "CHAPTER IV",
+            "Wherein the spring and causes of sinful fear are searched out, and the evils of such fears thence discovered",
+            "Sect. 1. Having shewed the nature of fear..."
+        )
+        val truncatedTitle =
+            "CHAP. IV: Wherein the spring and causes of sinful fear are searched out, and the evils of such fears"
+        assertEquals(
+            listOf("Sect. 1. Having shewed the nature of fear..."),
+            stripDuplicateLeadingTitleParagraph(flavelParas, truncatedTitle)
+        )
+        val richParas = flavelParas.map { RichParagraph(spans = listOf(RichTextSpan(text = it))) }
+        assertEquals(
+            listOf("Sect. 1. Having shewed the nature of fear..."),
+            stripDuplicateLeadingRichTitleParagraph(richParas, truncatedTitle).map { it.plainText }
+        )
     }
 
     @Test
@@ -384,8 +421,12 @@ class FurtherStudyTest {
 
     @Test
     fun testBibleListenModeHelpersAndTrackMatching() = runBlocking {
-        val appDir = Files.createTempDirectory("further_study_audio_app").toFile().apply { deleteOnExit() }
-        val audioDir = Files.createTempDirectory("further_study_audio_files").toFile().apply { deleteOnExit() }
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_audio_app")
+        }.toFile().apply { deleteOnExit() }
+        val audioDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_audio_files")
+        }.toFile().apply { deleteOnExit() }
         writeTinyWav(File(audioDir, "01_Genesis_01.wav"))
         writeTinyWav(File(audioDir, "09_1Samuel_03.wav"))
 
@@ -436,7 +477,9 @@ class FurtherStudyTest {
         val firstBook = manager.getModuleBooks(bible).firstOrNull() ?: return@runBlocking
         val firstChapter = firstBook.chapters.firstOrNull() ?: 1
 
-        val appDirNoAudio = Files.createTempDirectory("further_study_ui_no_audio").toFile().apply { deleteOnExit() }
+        val appDirNoAudio = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_ui_no_audio")
+        }.toFile().apply { deleteOnExit() }
         val unconfiguredAudioService = AudioBibleService(appDirNoAudio)
         val ttsServiceNoAudio = TtsService(appDirNoAudio)
         val notesRepoNoAudio = NotesRepository(appDirNoAudio)
@@ -473,8 +516,12 @@ class FurtherStudyTest {
         }
 
         // 2. With configured audio Bible, verify toggle, verse TTS button removal, and Audio Bible playback
-        val appDir = Files.createTempDirectory("further_study_ui_audio").toFile().apply { deleteOnExit() }
-        val audioDir = Files.createTempDirectory("further_study_ui_wavs").toFile().apply { deleteOnExit() }
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_ui_audio")
+        }.toFile().apply { deleteOnExit() }
+        val audioDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_ui_wavs")
+        }.toFile().apply { deleteOnExit() }
         writeTinyWav(File(audioDir, "${firstBook.bibleBook.osis}_$firstChapter.wav"))
 
         val audioService = AudioBibleService(appDir)
@@ -554,6 +601,834 @@ class FurtherStudyTest {
             assertTrue("💾 Save" in ttsModeTexts)
         } finally {
             audioService.player.stop()
+            scene.close()
+        }
+    }
+
+    @Test
+    fun testKeyTreeDepthOnHierarchicalGenBook() = runBlocking {
+        val tempAppDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_tree_depth")
+        }.toFile().apply { deleteOnExit() }
+        val manager = SwordManager(appDir = tempAppDir)
+        val book = ImportedBook(
+            metadata = ImportedBookMetadata(title = "Tree Hierarchy Test", author = "Tester"),
+            chapters = listOf(
+                ImportedChapter(id = "c1", title = "Council I", rawContent = "Council I", order = 0, parentId = null),
+                ImportedChapter(id = "c1_intro", title = "Historical Introduction", rawContent = "Intro", order = 1, parentId = "c1"),
+                ImportedChapter(id = "c1_canons", title = "The Canons", rawContent = "Canons", order = 2, parentId = "c1"),
+                ImportedChapter(id = "c1_can1", title = "Canon I", rawContent = "Canon I body", order = 3, parentId = "c1_canons"),
+                ImportedChapter(id = "c1_can2", title = "Canon II", rawContent = "Canon II body", order = 4, parentId = "c1_canons"),
+                ImportedChapter(id = "c2", title = "Council II", rawContent = "Council II", order = 5, parentId = null),
+                ImportedChapter(id = "c2_canons", title = "Canons of Constantinople", rawContent = "Constantinople", order = 6, parentId = "c2"),
+                ImportedChapter(id = "c2_can1", title = "Canon I (Council II)", rawContent = "Canon I body", order = 7, parentId = "c2_canons")
+            )
+        )
+        val compiled = SwordGenBookWriter.write(tempAppDir, book, preferredInitials = "TreeHierTest")
+        manager.refreshInstalledBooks()
+        val installed = manager.installedBooks.firstOrNull { it.initials.equals(compiled.initials, ignoreCase = true) }
+        assertNotNull(installed, "Expected compiled GenBook ${compiled.initials} to be loaded by SwordManager")
+
+        val keys = manager.getBookKeys(installed)
+        assertEquals(
+            listOf(
+                "Council I",
+                "Historical Introduction",
+                "The Canons",
+                "Canon I",
+                "Canon II",
+                "Council II",
+                "Canons of Constantinople",
+                "Canon I (Council II)"
+            ),
+            keys.map { it.name }
+        )
+        assertEquals(listOf(0, 1, 1, 2, 2, 0, 1, 2), keys.map { keyTreeDepth(it) })
+        assertEquals(2, keys[0].childCount)
+        assertEquals(0, keys[1].childCount)
+        assertEquals(2, keys[2].childCount)
+    }
+
+    @Test
+    fun testKeyTreeDepthGuardsCyclesAndWriterSanitizesParentCycles() = runBlocking {
+        // 1. Cyclic Key.parent chain must terminate safely via guard in keyTreeDepth
+        lateinit var nodeA: Key
+        lateinit var nodeB: Key
+        nodeA = object : DefaultKeyList(null, "Node A") {
+            override fun getParent(): Key = nodeB
+        }
+        nodeB = object : DefaultKeyList(null, "Node B") {
+            override fun getParent(): Key = nodeA
+        }
+        val depth = keyTreeDepth(nodeA)
+        assertTrue(depth in 1..16, "keyTreeDepth must terminate via cycle guard, got $depth")
+
+        // 2. Cyclic / self-referencing parentId values in ImportedBook fall back to root cleanly in SwordGenBookWriter
+        val tempAppDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_cycle_writer")
+        }.toFile().apply { deleteOnExit() }
+        val manager = SwordManager(appDir = tempAppDir)
+        val cyclicBook = ImportedBook(
+            metadata = ImportedBookMetadata(title = "Cyclic Parent Safety", author = "Tester"),
+            chapters = listOf(
+                ImportedChapter(id = "self", title = "Self Parent", rawContent = "<p>Self body</p>", order = 1, parentId = "self"),
+                ImportedChapter(id = "cycA", title = "Cycle A", rawContent = "<p>A body</p>", order = 2, parentId = "cycB"),
+                ImportedChapter(id = "cycB", title = "Cycle B", rawContent = "<p>B body</p>", order = 3, parentId = "cycA")
+            )
+        )
+        val compiled = SwordGenBookWriter.write(tempAppDir, cyclicBook, preferredInitials = "CycleSafe")
+        manager.refreshInstalledBooks()
+        val installed = manager.installedBooks.firstOrNull { it.initials.equals(compiled.initials, ignoreCase = true) }
+        assertNotNull(installed)
+        val keys = manager.getBookKeys(installed)
+        assertEquals(listOf("Self Parent", "Cycle A", "Cycle B"), keys.map { it.name })
+        assertEquals(listOf(0, 0, 0), keys.map { keyTreeDepth(it) })
+    }
+
+    @Test
+    fun testFilterStudyModulesMatchesNameInitialsLanguageAndCategory() {
+        val kjv = createDummyBook("KJV", "King James Version", "en", BookCategory.BIBLE)
+        val mhc = createDummyBook("MHC", "Matthew Henry Commentary", "en", BookCategory.COMMENTARY)
+        val councils = createDummyBook("SEVEN", "The Seven Ecumenical Councils", "en", BookCategory.GENERAL_BOOK)
+        val luther = createDummyBook("GerLut", "Lutherbibel 1912", "de", BookCategory.BIBLE)
+        val all = listOf(kjv, mhc, councils, luther)
+
+        assertEquals(all, filterStudyModules(all, ""))
+        assertEquals(all, filterStudyModules(all, "   "))
+        assertEquals(listOf(kjv), filterStudyModules(all, "james"))
+        assertEquals(listOf(mhc), filterStudyModules(all, "  mhc "))
+        assertEquals(listOf(luther), filterStudyModules(all, "german"))
+        assertEquals(listOf(councils), filterStudyModules(all, "general book"))
+        assertEquals(listOf(mhc), filterStudyModules(all, "commentary"))
+        assertTrue(filterStudyModules(all, "nonexistent_module_xyz").isEmpty())
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun testFurtherStudyModuleDropdownFiltersAndSelectsModule() = runBlocking {
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_module_filter")
+        }.toFile().apply { deleteOnExit() }
+        val modA = SwordGenBookWriter.write(
+            appDir,
+            ImportedBook(
+                metadata = ImportedBookMetadata(title = "Calvin Sermons FilterTokenA", author = "Calvin"),
+                chapters = listOf(ImportedChapter(id = "a1", title = "Sermon 1", rawContent = "<p>Alpha content</p>", order = 1))
+            ),
+            preferredInitials = "FILTERMODA"
+        )
+        val modB = SwordGenBookWriter.write(
+            appDir,
+            ImportedBook(
+                metadata = ImportedBookMetadata(title = "Geneva Catechism FilterTokenB", author = "Calvin"),
+                chapters = listOf(ImportedChapter(id = "b1", title = "Question 1", rawContent = "<p>Beta content</p>", order = 1))
+            ),
+            preferredInitials = "FILTERMODB"
+        )
+        val modC = SwordGenBookWriter.write(
+            appDir,
+            ImportedBook(
+                metadata = ImportedBookMetadata(title = "Augustine Confessions FilterTokenC", author = "Augustine"),
+                chapters = listOf(ImportedChapter(id = "c1", title = "Book 1", rawContent = "<p>Gamma content</p>", order = 1))
+            ),
+            preferredInitials = "FILTERMODC"
+        )
+        val manager = SwordManager(appDir = appDir)
+        val ttsService = TtsService(appDir)
+        val audioService = AudioBibleService(appDir)
+        val notesRepo = NotesRepository(appDir)
+        val sessionState = SessionReadingState().apply {
+            furtherStudySelectedModuleInitials = modA.initials
+        }
+
+        val scene = ImageComposeScene(
+            width = 1280,
+            height = 850,
+            density = Density(1f),
+            coroutineContext = Dispatchers.Unconfined
+        ) {
+            FurtherStudyView(
+                manager = manager,
+                ttsService = ttsService,
+                audioPlayer = audioService.player,
+                audioService = audioService,
+                sessionState = sessionState,
+                notesRepository = notesRepo,
+                onOpenDownload = {},
+                onOpenTtsSettings = {}
+            )
+        }
+        try {
+            var t = 0L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            fun allTexts(): List<String> = extractAllNodes(scene)
+                .filter { it.layoutInfo.isPlaced }
+                .flatMap { node ->
+                    node.config.getOrElseNullable(SemanticsProperties.Text) { null }?.map { it.text } ?: emptyList()
+                }
+
+            // Open primary module dropdown card
+            t = clickNodeWithText(scene, "Module: Calvin Sermons FilterTokenA", t)
+
+            val totalModules = manager.installedBooks.size
+            val openedTexts = allTexts()
+            assertTrue(
+                openedTexts.any { it.contains("$totalModules module") },
+                "Filter popup should show total module count ($totalModules) in: $openedTexts"
+            )
+
+            fun findFilterField(): SemanticsNode = extractAllNodes(scene).last { n ->
+                n.config.getOrElseNullable(SemanticsProperties.EditableText) { null } != null &&
+                    SemanticsActions.SetText in n.config
+            }
+
+            // Type filter query into the popup's OutlinedTextField
+            val setFirstResult = findFilterField().config[SemanticsActions.SetText].action?.invoke(AnnotatedString("FilterToken"))
+            assertEquals(true, setFirstResult, "First SetText should succeed")
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            val groupTexts = allTexts()
+            assertTrue(
+                "3 of $totalModules modules" in groupTexts,
+                "Expected filtered count '3 of $totalModules modules' in: $groupTexts"
+            )
+            assertTrue("Geneva Catechism FilterTokenB" in groupTexts)
+            assertTrue("Augustine Confessions FilterTokenC" in groupTexts)
+
+            // Clear filter via "✕" button, then filter by module initials (FILTERMODB)
+            val clearTextNode = extractAllNodes(scene).first { n ->
+                n.config.getOrElseNullable(SemanticsProperties.Text) { null }?.any { it.text == "✕" } == true
+            }
+            val clearNode = generateSequence(clearTextNode) { it.parent }.first { SemanticsActions.OnClick in it.config }
+            assertEquals(true, clearNode.config[SemanticsActions.OnClick].action?.invoke())
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+            assertTrue("$totalModules modules" in allTexts(), "Clicking clear should restore full module count in: ${allTexts()}")
+
+            val setSecondResult = findFilterField().config[SemanticsActions.SetText].action?.invoke(AnnotatedString(modB.initials))
+            Snapshot.sendApplyNotifications()
+            assertEquals(true, setSecondResult, "Second SetText should succeed")
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            val filteredTexts = allTexts()
+            assertTrue(
+                "1 of $totalModules modules" in filteredTexts,
+                "Expected filtered count '1 of $totalModules modules' in: $filteredTexts"
+            )
+            assertTrue(
+                "Geneva Catechism FilterTokenB" in filteredTexts,
+                "Matching module should appear when filtering by initials (${modB.initials})"
+            )
+            // Verify non-matching module node is deactivated/removed from active semantics tree
+            val activeItemCount = extractAllNodes(scene)
+                .filter { n ->
+                    n.config.getOrElseNullable(SemanticsProperties.Text) { null }
+                        ?.any { it.text == "Augustine Confessions FilterTokenC" } == true
+                }
+            assertTrue(
+                activeItemCount.isEmpty() || activeItemCount.none { it.boundsInWindow.height > 0f && it.config.contains(SemanticsActions.OnClick) },
+                "Non-matching module should not be clickable/active after narrowing filter"
+            )
+
+            // Click filtered module to select it and close popup
+            val targetTextNode = extractAllNodes(scene).first { n ->
+                n.layoutInfo.isPlaced &&
+                    n.config.getOrElseNullable(SemanticsProperties.Text) { null }?.any { it.text == "Geneva Catechism FilterTokenB" } == true
+            }
+            val targetRow = generateSequence(targetTextNode) { it.parent }.first { SemanticsActions.OnClick in it.config }
+            assertEquals(true, targetRow.config[SemanticsActions.OnClick].action?.invoke())
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+            assertEquals(modB.initials, sessionState.furtherStudySelectedModuleInitials)
+            val afterSelectTexts = allTexts()
+            assertTrue(
+                "Module: Geneva Catechism FilterTokenB" in afterSelectTexts,
+                "Selected module label should update in header bar"
+            )
+        } finally {
+            scene.close()
+        }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class, InternalComposeUiApi::class)
+    @Test
+    fun testFurtherStudyTtsStatusBarTextIsSelectable() = runBlocking {
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_tts_status_sel")
+        }.toFile().apply { deleteOnExit() }
+        val manager = SwordManager(appDir = appDir)
+        val ttsService = TtsService(appDir)
+        val audioService = AudioBibleService(appDir)
+        ttsService.readParagraph("Sec", "Sub", 0, "", audioService.player)
+        val expectedMsg = assertNotNull(ttsService.statusMessage)
+        val notesRepo = NotesRepository(appDir)
+        val sessionState = SessionReadingState()
+        var copiedEntry: ClipEntry? = null
+        val fakeClipboard = object : Clipboard {
+            override suspend fun getClipEntry(): ClipEntry? = copiedEntry
+            override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+                copiedEntry = clipEntry
+            }
+            override val nativeClipboard: NativeClipboard
+                get() = throw UnsupportedOperationException("not needed")
+        }
+
+        val scene = ImageComposeScene(
+            width = 1280,
+            height = 850,
+            density = Density(1f),
+            coroutineContext = Dispatchers.Unconfined
+        ) {
+            CompositionLocalProvider(LocalClipboard provides fakeClipboard) {
+                FurtherStudyView(
+                    manager = manager,
+                    ttsService = ttsService,
+                    audioPlayer = audioService.player,
+                    audioService = audioService,
+                    sessionState = sessionState,
+                    notesRepository = notesRepo,
+                    onOpenDownload = {},
+                    onOpenTtsSettings = {}
+                )
+            }
+        }
+        try {
+            var t = 0L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            val statusNode = extractAllNodes(scene).first { n ->
+                n.layoutInfo.isPlaced &&
+                    n.config.getOrElseNullable(SemanticsProperties.Text) { null }
+                        ?.any { it.text == expectedMsg } == true
+            }
+            val bounds = statusNode.boundsInWindow
+            val y = (bounds.top + bounds.bottom) / 2f
+            val start = Offset(bounds.left + 1f, y)
+            val end = Offset(bounds.right - 1f, y)
+
+            scene.sendPointerEvent(PointerEventType.Move, start)
+            scene.sendPointerEvent(PointerEventType.Press, start, buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary)
+            scene.sendPointerEvent(PointerEventType.Move, Offset(bounds.left + 30f, y), buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary)
+            scene.sendPointerEvent(PointerEventType.Move, end, buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary)
+            scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(isPrimaryPressed = false), button = PointerButton.Primary)
+            t += 16_000_000L
+            scene.render(t)
+
+            scene.sendKeyEvent(KeyEvent(ComposeKey.C, KeyEventType.KeyDown, isCtrlPressed = true))
+            scene.sendKeyEvent(KeyEvent(ComposeKey.C, KeyEventType.KeyUp, isCtrlPressed = true))
+            t += 16_000_000L
+            scene.render(t)
+
+            val transferable = copiedEntry?.nativeClipEntry as? java.awt.datatransfer.Transferable
+            val copiedText = transferable?.getTransferData(java.awt.datatransfer.DataFlavor.stringFlavor) as? String
+            assertEquals(expectedMsg, copiedText)
+        } finally {
+            scene.close()
+        }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun testFurtherStudyTextAreaDisplaysAndScrollsWithScrollbar() = runBlocking {
+        // 1. General Book rich paragraph text area displays scrollbar and scrolls when dragged
+        val genBookAppDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_genbook_scrollbar")
+        }.toFile().apply { deleteOnExit() }
+        val longBody = (1..40).joinToString("") { idx ->
+            "<p>Paragraph $idx: Verily this is a long test paragraph to guarantee vertical overflow in the reading pane.</p>"
+        }
+        val genBook = SwordGenBookWriter.write(
+            genBookAppDir,
+            ImportedBook(
+                metadata = ImportedBookMetadata(title = "Scrollbar GenBook Test", author = "Tester"),
+                chapters = listOf(ImportedChapter(id = "ch1", title = "Long Chapter", rawContent = longBody, order = 1))
+            ),
+            preferredInitials = "SCRLGEN"
+        )
+        val genManager = SwordManager(appDir = genBookAppDir)
+        val genTtsService = TtsService(genBookAppDir)
+        val genAudioService = AudioBibleService(genBookAppDir)
+        val genNotesRepo = NotesRepository(genBookAppDir)
+        val genSession = SessionReadingState().apply {
+            furtherStudySelectedModuleInitials = genBook.initials
+        }
+
+        val genScene = ImageComposeScene(
+            width = 1280,
+            height = 520,
+            density = Density(1f),
+            coroutineContext = Dispatchers.Unconfined
+        ) {
+            FurtherStudyView(
+                manager = genManager,
+                ttsService = genTtsService,
+                audioPlayer = genAudioService.player,
+                audioService = genAudioService,
+                sessionState = genSession,
+                notesRepository = genNotesRepo,
+                onOpenDownload = {},
+                onOpenTtsSettings = {}
+            )
+        }
+        try {
+            var t = 0L
+            repeat(40) {
+                genScene.render(t)
+                val hasPara1 = extractAllNodes(genScene).any { node ->
+                    node.layoutInfo.isPlaced &&
+                        node.config.getOrElseNullable(SemanticsProperties.Text) { null }
+                            ?.any { it.text.contains("Paragraph 1:") } == true
+                }
+                if (hasPara1) return@repeat
+                Thread.sleep(50)
+                t += 50_000_000L
+            }
+
+            val scrollbarNode = extractAllNodes(genScene).firstOrNull { n ->
+                n.layoutInfo.isPlaced &&
+                    n.config.getOrElseNullable(SemanticsProperties.TestTag) { null } == "further_study_text_scrollbar"
+            }
+            assertNotNull(scrollbarNode, "Expected further_study_text_scrollbar in General Book reading pane")
+            val sbBounds = scrollbarNode.boundsInWindow
+            assertTrue(sbBounds.width > 0f && sbBounds.height > 100f, "Scrollbar bounds should be non-trivial: $sbBounds")
+
+            val dragX = (sbBounds.left + sbBounds.right) / 2f
+            val startY = sbBounds.top + 12f
+            val endY = sbBounds.bottom - 12f
+            genScene.sendPointerEvent(PointerEventType.Move, Offset(dragX, startY))
+            genScene.sendPointerEvent(
+                PointerEventType.Press,
+                Offset(dragX, startY),
+                buttons = PointerButtons(isPrimaryPressed = true),
+                button = PointerButton.Primary
+            )
+            genScene.sendPointerEvent(
+                PointerEventType.Move,
+                Offset(dragX, endY),
+                buttons = PointerButtons(isPrimaryPressed = true),
+                button = PointerButton.Primary
+            )
+            genScene.sendPointerEvent(
+                PointerEventType.Release,
+                Offset(dragX, endY),
+                buttons = PointerButtons(isPrimaryPressed = false),
+                button = PointerButton.Primary
+            )
+            t += 16_000_000L
+            genScene.render(t)
+            t += 16_000_000L
+            genScene.render(t)
+
+            val sectionKey = "${genSession.genBookSectionKey(genBook.initials, 0, "Long Chapter")}|paras"
+            val savedPos = genSession.getSectionScrollPosition(sectionKey)
+            assertTrue(
+                savedPos.firstVisibleItemIndex > 0 || savedPos.firstVisibleItemScrollOffset > 0,
+                "Dragging General Book scrollbar should scroll content (pos=$savedPos)"
+            )
+        } finally {
+            genScene.close()
+        }
+
+        // 2. Verse-based Bible reading pane displays scrollbar and scrolls when dragged (when a Bible is installed)
+        val bibleManager = SwordManager()
+        val bible = bibleManager.installedBibles.firstOrNull() ?: return@runBlocking
+        val firstBook = bibleManager.getModuleBooks(bible).firstOrNull() ?: return@runBlocking
+        val firstChapter = firstBook.chapters.firstOrNull() ?: 1
+        val bibleAppDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_bible_scrollbar")
+        }.toFile().apply { deleteOnExit() }
+        val bibleTts = TtsService(bibleAppDir)
+        val bibleAudio = AudioBibleService(bibleAppDir)
+        val bibleNotes = NotesRepository(bibleAppDir)
+        val bibleSession = SessionReadingState().apply {
+            furtherStudySelectedModuleInitials = bible.initials
+        }
+
+        val bibleScene = ImageComposeScene(
+            width = 1280,
+            height = 480,
+            density = Density(1f),
+            coroutineContext = Dispatchers.Unconfined
+        ) {
+            FurtherStudyView(
+                manager = bibleManager,
+                ttsService = bibleTts,
+                audioPlayer = bibleAudio.player,
+                audioService = bibleAudio,
+                sessionState = bibleSession,
+                notesRepository = bibleNotes,
+                onOpenDownload = {},
+                onOpenTtsSettings = {}
+            )
+        }
+        try {
+            var t = 0L
+            repeat(40) {
+                bibleScene.render(t)
+                val loaded = extractAllNodes(bibleScene).any { node ->
+                    node.layoutInfo.isPlaced &&
+                        node.config.getOrElseNullable(SemanticsProperties.Text) { null }
+                            ?.any { it.text == "🔊 Read Chapter" } == true
+                }
+                if (loaded) return@repeat
+                Thread.sleep(50)
+                t += 50_000_000L
+            }
+
+            val bibleScrollbar = extractAllNodes(bibleScene).firstOrNull { n ->
+                n.layoutInfo.isPlaced &&
+                    n.config.getOrElseNullable(SemanticsProperties.TestTag) { null } == "further_study_text_scrollbar"
+            }
+            assertNotNull(bibleScrollbar, "Expected further_study_text_scrollbar in Bible passage reading pane")
+            val sbBounds = bibleScrollbar.boundsInWindow
+            assertTrue(sbBounds.width > 0f && sbBounds.height > 80f, "Bible scrollbar bounds should be non-trivial: $sbBounds")
+
+            val dragX = (sbBounds.left + sbBounds.right) / 2f
+            val startY = sbBounds.top + 10f
+            val endY = sbBounds.bottom - 10f
+            bibleScene.sendPointerEvent(PointerEventType.Move, Offset(dragX, startY))
+            bibleScene.sendPointerEvent(
+                PointerEventType.Press,
+                Offset(dragX, startY),
+                buttons = PointerButtons(isPrimaryPressed = true),
+                button = PointerButton.Primary
+            )
+            bibleScene.sendPointerEvent(
+                PointerEventType.Move,
+                Offset(dragX, endY),
+                buttons = PointerButtons(isPrimaryPressed = true),
+                button = PointerButton.Primary
+            )
+            bibleScene.sendPointerEvent(
+                PointerEventType.Release,
+                Offset(dragX, endY),
+                buttons = PointerButtons(isPrimaryPressed = false),
+                button = PointerButton.Primary
+            )
+            t += 16_000_000L
+            bibleScene.render(t)
+            t += 16_000_000L
+            bibleScene.render(t)
+
+            val bibleSectionKey = "${bibleSession.verseSectionKey("primary", bible.initials, firstBook.bibleBook.osis, firstChapter, 0)}|verses"
+            val bibleSavedPos = bibleSession.getSectionScrollPosition(bibleSectionKey)
+            assertTrue(
+                bibleSavedPos.firstVisibleItemIndex > 0 || bibleSavedPos.firstVisibleItemScrollOffset > 0,
+                "Dragging Bible scrollbar should scroll verses (pos=$bibleSavedPos)"
+            )
+        } finally {
+            bibleScene.close()
+        }
+    }
+
+    @Test
+    fun testResolveFurtherStudyFallbackModulePrefersSelectedBibleOrFirstInstalled() {
+        val tempDir = Files.createTempDirectory("further_study_fallback_unit").toFile().apply { deleteOnExit() }
+        val manager = SwordManager(appDir = tempDir)
+
+        val bible1 = createDummyBook("B1", "Bible One", "en", BookCategory.BIBLE)
+        val bible2 = createDummyBook("B2", "Bible Two", "en", BookCategory.BIBLE)
+        val gen1 = createDummyBook("GEN1", "General One", "en", BookCategory.GENERAL_BOOK)
+
+        // 1. Default Bible selected and present in installed list -> selects default Bible
+        manager.selectedBible = bible2
+        assertEquals(
+            "B2",
+            resolveFurtherStudyFallbackModule(manager, listOf(gen1, bible1, bible2))?.initials
+        )
+
+        // 2. Selected Bible missing from installed list -> falls back to first installed module
+        assertEquals(
+            "GEN1",
+            resolveFurtherStudyFallbackModule(manager, listOf(gen1, bible1))?.initials
+        )
+
+        // 3. No default Bible selected (null) -> falls back to first installed module
+        manager.selectedBible = null
+        assertEquals(
+            "GEN1",
+            resolveFurtherStudyFallbackModule(manager, listOf(gen1, bible1, bible2))?.initials
+        )
+
+        // 4. No modules installed -> returns null
+        assertNull(resolveFurtherStudyFallbackModule(manager, emptyList()))
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class, InternalComposeUiApi::class)
+    @Test
+    fun testFurtherStudyRegeneratesDropdownOnInstallAndUninstallAndMovesToDefaultBible(): Unit = runBlocking {
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_install_uninstall_ui")
+        }.toFile().apply { deleteOnExit() }
+
+        val firstCompiled = SwordGenBookWriter.write(
+            appDir,
+            ImportedBook(
+                metadata = ImportedBookMetadata(title = "Initial Study Book Alpha", author = "Author A"),
+                chapters = listOf(ImportedChapter(id = "a1", title = "Part 1", rawContent = "<p>Alpha</p>", order = 1))
+            ),
+            preferredInitials = "INSTMODA"
+        )
+        val manager = SwordManager(appDir = appDir)
+        val initialInstalled = manager.installedBooks.firstOrNull {
+            it.initials.equals(firstCompiled.initials, ignoreCase = true)
+        }
+        assertNotNull(initialInstalled)
+
+        val ttsService = TtsService(appDir)
+        val audioService = AudioBibleService(appDir)
+        val notesRepo = NotesRepository(appDir)
+        val sessionState = SessionReadingState().apply {
+            furtherStudySelectedModuleInitials = initialInstalled.initials
+        }
+
+        val scene = ImageComposeScene(
+            width = 1280,
+            height = 850,
+            density = Density(1f),
+            coroutineContext = Dispatchers.Unconfined
+        ) {
+            FurtherStudyView(
+                manager = manager,
+                ttsService = ttsService,
+                audioPlayer = audioService.player,
+                audioService = audioService,
+                sessionState = sessionState,
+                notesRepository = notesRepo,
+                onOpenDownload = {},
+                onOpenTtsSettings = {}
+            )
+        }
+
+        try {
+            var t = 0L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            fun allTexts(): List<String> = extractAllNodes(scene)
+                .filter { it.layoutInfo.isPlaced }
+                .flatMap { node ->
+                    node.config.getOrElseNullable(SemanticsProperties.Text) { null }?.map { it.text } ?: emptyList()
+                }
+
+            val initialCount = manager.installedBooks.size
+            assertTrue("$initialCount Modules Installed" in allTexts())
+
+            // Install a second module while FurtherStudyView is active
+            val secondCompiled = SwordGenBookWriter.write(
+                appDir,
+                ImportedBook(
+                    metadata = ImportedBookMetadata(title = "Newly Installed Book Beta", author = "Author B"),
+                    chapters = listOf(ImportedChapter(id = "b1", title = "Chapter 1", rawContent = "<p>Beta</p>", order = 1))
+                ),
+                preferredInitials = "INSTMODB"
+            )
+            manager.refreshInstalledBooksAsync()
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            val afterInstallCount = manager.installedBooks.size
+            assertEquals(initialCount + 1, afterInstallCount)
+            assertTrue(
+                "$afterInstallCount Modules Installed" in allTexts(),
+                "Header count should update after install: ${allTexts()}"
+            )
+
+            // Filter to General Books so all installed GenBooks fit cleanly in dropdown viewport
+            val genTabText = allTexts().first { it.startsWith("General Books (") }
+            t = clickNodeWithText(scene, genTabText, t)
+
+            // Open primary dropdown and verify newly installed module appears
+            t = clickNodeWithText(scene, "Module: Initial Study Book Alpha", t)
+            val popupTextsAfterInstall = allTexts()
+            assertTrue(
+                "Newly Installed Book Beta" in popupTextsAfterInstall,
+                "Regenerated dropdown must include newly installed module: $popupTextsAfterInstall"
+            )
+
+            // Select the newly installed module
+            t = clickNodeWithText(scene, "Newly Installed Book Beta", t)
+            assertEquals(secondCompiled.initials, sessionState.furtherStudySelectedModuleInitials)
+            assertTrue("Module: Newly Installed Book Beta" in allTexts())
+
+            // Uninstall the newly installed module
+            val secondBook = manager.installedBooks.first {
+                it.initials.equals(secondCompiled.initials, ignoreCase = true)
+            }
+            assertTrue(manager.uninstallBook(secondBook))
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            val expectedFallback = manager.selectedBible ?: manager.installedBooks.first()
+            val afterUninstallCount = manager.installedBooks.size
+            assertEquals(initialCount, afterUninstallCount)
+            assertEquals(
+                expectedFallback.initials,
+                sessionState.furtherStudySelectedModuleInitials,
+                "Uninstalling a module must move user to default Bible (or first installed module)"
+            )
+            val afterUninstallTexts = allTexts()
+            assertTrue(
+                "Module: ${expectedFallback.name}" in afterUninstallTexts,
+                "Expected 'Module: ${expectedFallback.name}' in: $afterUninstallTexts"
+            )
+            assertFalse(
+                "Module: Newly Installed Book Beta" in afterUninstallTexts,
+                "Uninstalled module must no longer be selected"
+            )
+
+            // Re-open dropdown and confirm regenerated list has decremented count and excludes uninstalled module
+            t = clickNodeWithText(scene, "Module: ${expectedFallback.name}", t)
+            val popupAfterUninstall = allTexts()
+            assertTrue(
+                popupAfterUninstall.any { it.contains("$afterUninstallCount module") },
+                "Popup count must reflect $afterUninstallCount modules after uninstall: $popupAfterUninstall"
+            )
+            fun findFilterField(): SemanticsNode = extractAllNodes(scene).last { n ->
+                n.config.getOrElseNullable(SemanticsProperties.EditableText) { null } != null &&
+                    SemanticsActions.SetText in n.config
+            }
+            assertEquals(true, findFilterField().config[SemanticsActions.SetText].action?.invoke(AnnotatedString(expectedFallback.initials)))
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+            assertTrue(
+                expectedFallback.name in allTexts(),
+                "Regenerated dropdown must include fallback module '${expectedFallback.name}'"
+            )
+            assertEquals(true, findFilterField().config[SemanticsActions.SetText].action?.invoke(AnnotatedString(secondCompiled.initials)))
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+            assertTrue(
+                "No matching modules" in allTexts(),
+                "Regenerated dropdown must omit uninstalled module '${secondCompiled.initials}': ${allTexts()}"
+            )
+
+            // Dismiss popup cleanly
+            scene.sendKeyEvent(KeyEvent(ComposeKey.Escape, KeyEventType.KeyDown))
+            scene.sendKeyEvent(KeyEvent(ComposeKey.Escape, KeyEventType.KeyUp))
+            t += 16_000_000L
+            scene.render(t)
+            Unit
+        } finally {
+            manager.installedBooks
+                .firstOrNull { it.initials.equals("INSTMODB", ignoreCase = true) }
+                ?.let { manager.uninstallBook(it) }
+            manager.installedBooks
+                .firstOrNull { it.initials.equals("INSTMODA", ignoreCase = true) }
+                ?.let { manager.uninstallBook(it) }
+            manager.close()
+            scene.close()
+        }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun testFurtherStudyMovesToFirstInstalledModuleWhenNoDefaultBibleSelected(): Unit = runBlocking {
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("further_study_no_default_bible")
+        }.toFile().apply { deleteOnExit() }
+
+        val manager = SwordManager(appDir = appDir)
+        val firstBook = createDummyBook("FIRSTMOD", "First Installed Fallback", "en", BookCategory.GENERAL_BOOK)
+        val secondBook = createDummyBook("SECONDMOD", "Second Installed Active", "en", BookCategory.GENERAL_BOOK)
+        val extraBook = createDummyBook("EXTRAMOD", "Extra Removed Module", "en", BookCategory.GENERAL_BOOK)
+
+        manager.installedBooks.clear()
+        manager.installedBooks.addAll(listOf(firstBook, secondBook, extraBook))
+        manager.selectedBible = null
+
+        val ttsService = TtsService(appDir)
+        val audioService = AudioBibleService(appDir)
+        val notesRepo = NotesRepository(appDir)
+        val sessionState = SessionReadingState().apply {
+            furtherStudySelectedModuleInitials = secondBook.initials
+        }
+
+        val scene = ImageComposeScene(
+            width = 1280,
+            height = 850,
+            density = Density(1f),
+            coroutineContext = Dispatchers.Unconfined
+        ) {
+            FurtherStudyView(
+                manager = manager,
+                ttsService = ttsService,
+                audioPlayer = audioService.player,
+                audioService = audioService,
+                sessionState = sessionState,
+                notesRepository = notesRepo,
+                onOpenDownload = {},
+                onOpenTtsSettings = {}
+            )
+        }
+
+        try {
+            var t = 0L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            fun allTexts(): List<String> = extractAllNodes(scene)
+                .filter { it.layoutInfo.isPlaced }
+                .flatMap { node ->
+                    node.config.getOrElseNullable(SemanticsProperties.Text) { null }?.map { it.text } ?: emptyList()
+                }
+
+            assertTrue("Module: Second Installed Active" in allTexts())
+
+            // Remove the active module while selectedBible is null -> falls back to first installed module
+            manager.installedBooks.remove(secondBook)
+            Snapshot.sendApplyNotifications()
+            t += 16_000_000L
+            scene.render(t)
+            t += 16_000_000L
+            scene.render(t)
+
+            assertEquals("FIRSTMOD", sessionState.furtherStudySelectedModuleInitials)
+            assertTrue(
+                "Module: First Installed Fallback" in allTexts(),
+                "Expected fallback to first installed module when no default Bible is selected: ${allTexts()}"
+            )
+
+            // Open dropdown and verify regenerated entries match remaining modules
+            t = clickNodeWithText(scene, "Module: First Installed Fallback", t)
+            val dropdownTexts = allTexts()
+            assertTrue("First Installed Fallback" in dropdownTexts)
+            assertTrue("Extra Removed Module" in dropdownTexts)
+            assertFalse("Second Installed Active" in dropdownTexts)
+            Unit
+        } finally {
+            manager.close()
             scene.close()
         }
     }

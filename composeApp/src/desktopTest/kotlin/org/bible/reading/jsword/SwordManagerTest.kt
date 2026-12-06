@@ -14,10 +14,13 @@ import org.crosswire.jsword.passage.DefaultLeafKeyList
 import org.crosswire.jsword.passage.Key
 import org.crosswire.jsword.passage.Verse
 import org.jdom2.Content
+import org.jdom2.Element
+import org.jdom2.Text
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class SwordManagerTest {
@@ -198,5 +201,109 @@ class SwordManagerTest {
 
         // Explicit maxLimit still works if passed
         assertEquals(50, manager.getBookKeys(flatBook, maxLimit = 50).size)
+    }
+
+    @Test
+    fun testReadKeyContentDisambiguatesIdenticalLeafKeyNamesInCache() {
+        val manager = SwordManager()
+
+        fun makeNode(name: String, parent: Key?, children: List<Key> = emptyList()): Key {
+            return object : DefaultKeyList(parent, name) {
+                override fun getParent(): Key? = parent
+                override fun getChildCount(): Int = children.size
+                override fun get(index: Int): Key = children[index]
+            }
+        }
+
+        val council1Children = mutableListOf<Key>()
+        val council2Children = mutableListOf<Key>()
+        val rootChildren = mutableListOf<Key>()
+        val root = object : DefaultKeyList(null, "Root") {
+            override fun getChildCount(): Int = rootChildren.size
+            override fun get(index: Int): Key = rootChildren[index]
+        }
+        val council1 = makeNode("Council I", root, council1Children)
+        val council2 = makeNode("Council II", root, council2Children)
+        rootChildren.addAll(listOf(council1, council2))
+
+        val canonUnderC1 = makeNode("Canon I", council1)
+        val canonUnderC2 = makeNode("Canon I", council2)
+        council1Children.add(canonUnderC1)
+        council2Children.add(canonUnderC2)
+
+        val meta = DefaultBookMetaData(
+            SwordBookDriver.instance(),
+            "Duplicate Tree Path Cache Book",
+            BookCategory.GENERAL_BOOK
+        )
+        val book = object : AbstractBook(meta, null) {
+            override fun getGlobalKeyList(): Key = root
+            override fun contains(key: Key): Boolean = true
+            override fun getRawText(key: Key): String = ""
+            override fun getOsis(key: Key, processor: RawTextToXmlProcessor): MutableList<Content> = mutableListOf()
+            override fun getOsisIterator(key: Key, allowEmpty: Boolean, allowGenTitles: Boolean): MutableIterator<Content> {
+                val body = if (key === canonUnderC1) "Nicaea Canon I text" else "Constantinople Canon I text"
+                val p = Element("p").apply { addContent(Text(body)) }
+                return mutableListOf<Content>(p).iterator()
+            }
+            override fun setRawText(key: Key, rawData: String) {}
+            override fun setAliasKey(alias: Key, source: Key) {}
+            override fun getValidKey(name: String): Key = DefaultLeafKeyList(name)
+            override fun getKey(name: String): Key = DefaultLeafKeyList(name)
+            override fun createEmptyKeyList(): Key = DefaultKeyList(null, "Empty")
+            override fun isWritable(): Boolean = false
+        }
+
+        val first = manager.readKeyContent(book, canonUnderC1)
+        val second = manager.readKeyContent(book, canonUnderC2)
+        assertEquals("Nicaea Canon I text", first)
+        assertEquals("Constantinople Canon I text", second)
+        assertNotEquals(first, second, "Identical leaf names under different parents must not collide in cache")
+        assertEquals(first, manager.getCachedKeyContent(book, canonUnderC1))
+        assertEquals(second, manager.getCachedKeyContent(book, canonUnderC2))
+    }
+
+    @Test
+    fun testReadKeyContentAndParagraphsOptionalDuplicateTitleStripping() {
+        val manager = SwordManager()
+        val leaf = DefaultLeafKeyList("CHAP. III: Shewing the various uses of Fear, both natural, sinful, and religious, in the government")
+        val root = object : DefaultKeyList(null, "Root") {
+            override fun getChildCount(): Int = 1
+            override fun get(index: Int): Key = leaf
+        }
+        val meta = DefaultBookMetaData(
+            SwordBookDriver.instance(),
+            "Title Dedup Unit Book",
+            BookCategory.GENERAL_BOOK
+        )
+        val book = object : AbstractBook(meta, null) {
+            override fun getGlobalKeyList(): Key = root
+            override fun contains(key: Key): Boolean = true
+            override fun getRawText(key: Key): String = ""
+            override fun getOsis(key: Key, processor: RawTextToXmlProcessor): MutableList<Content> = mutableListOf()
+            override fun getOsisIterator(key: Key, allowEmpty: Boolean, allowGenTitles: Boolean): MutableIterator<Content> {
+                val p1 = Element("p").apply { addContent(Text("CHAPTER III")) }
+                val p2 = Element("p").apply {
+                    addContent(Text("Shewing the various uses of Fear, both natural, sinful, and religious, in the government of the world by Providence"))
+                }
+                val p3 = Element("p").apply { addContent(Text("HAVING taken a brief view of natural fear.")) }
+                return mutableListOf<Content>(p1, p2, p3).iterator()
+            }
+            override fun setRawText(key: Key, rawData: String) {}
+            override fun setAliasKey(alias: Key, source: Key) {}
+            override fun getValidKey(name: String): Key = DefaultLeafKeyList(name)
+            override fun getKey(name: String): Key = DefaultLeafKeyList(name)
+            override fun createEmptyKeyList(): Key = DefaultKeyList(null, "Empty")
+            override fun isWritable(): Boolean = false
+        }
+
+        val raw = manager.readKeyContent(book, leaf)
+        assertTrue(raw.startsWith("CHAPTER III"), raw)
+
+        val dedupText = manager.readKeyContent(book, leaf, stripDuplicateTitle = true)
+        assertEquals("HAVING taken a brief view of natural fear.", dedupText)
+
+        val dedupParas = manager.readFormattedKeyParagraphs(book, leaf, stripDuplicateTitle = true)
+        assertEquals(listOf("HAVING taken a brief view of natural fear."), dedupParas.map { it.plainText })
     }
 }

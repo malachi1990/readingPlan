@@ -19,6 +19,8 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
+import kotlin.time.Duration.Companion.milliseconds
 
 class KokoroManager(
     private val appDir: File,
@@ -56,6 +58,26 @@ class KokoroManager(
             }
         }
 
+        /**
+         * Maps a Kokoro voice ID prefix (e.g. `af_heart`, `bf_emma`, `bm_george`, `ff_siwis`)
+         * to `(onnxLang, torchLangCode)`.
+         */
+        internal fun resolveKokoroLang(voiceId: String): Pair<String, String> {
+            val prefix = voiceId.trim().lowercase().take(2)
+            return when (prefix) {
+                "af", "am" -> "en-us" to "a"
+                "bf", "bm" -> "en-gb" to "b"
+                "ef", "em" -> "es" to "e"
+                "ff", "fm" -> "fr-fr" to "f"
+                "hf", "hm" -> "hi" to "h"
+                "if", "im" -> "it" to "i"
+                "jf", "jm" -> "ja" to "j"
+                "pf", "pm" -> "pt-br" to "p"
+                "zf", "zm" -> "cmn" to "z"
+                else -> "en-us" to "a"
+            }
+        }
+
         private val WORKER_SCRIPT = """
             import json
             import sys
@@ -87,7 +109,7 @@ class KokoroManager(
                     )
                 return kokoro, f"Active providers: {providers_list}"
 
-            def load_kokoro_torch(use_cuda):
+            def load_kokoro_torch(use_cuda, lang_code="a"):
                 from kokoro import KPipeline
                 import torch
                 device = "cuda" if (use_cuda and torch.cuda.is_available()) else "cpu"
@@ -95,13 +117,17 @@ class KokoroManager(
                     raise RuntimeError(
                         f"CUDA was requested, but Kokoro fell back to CPU. DEVICE: {device}"
                     )
-                pipeline = KPipeline(lang_code="a", device=device)
+                pipeline = KPipeline(lang_code=lang_code, device=device)
                 return pipeline, f"DEVICE: {device}"
 
-            def get_engine(model_path, voices_path, use_cuda):
+            def get_engine(model_path, voices_path, use_cuda, torch_lang="a"):
                 global cached_backend, cached_key, cached_engine
-                key = (model_path, voices_path, bool(use_cuda))
-                if cached_engine is not None and cached_key == key:
+                onnx_key = ("onnx", model_path, voices_path, bool(use_cuda))
+                if cached_engine is not None and cached_backend == "onnx" and cached_key == onnx_key:
+                    return cached_backend, cached_engine[0], cached_engine[1]
+
+                torch_key = ("torch", bool(use_cuda), torch_lang)
+                if cached_engine is not None and cached_backend == "torch" and cached_key == torch_key:
                     return cached_backend, cached_engine[0], cached_engine[1]
 
                 cached_engine = None
@@ -110,13 +136,13 @@ class KokoroManager(
                 try:
                     engine, info = load_kokoro_onnx(model_path, voices_path, use_cuda)
                     cached_backend = "onnx"
-                    cached_key = key
+                    cached_key = onnx_key
                     cached_engine = (engine, info)
                     return cached_backend, engine, info
                 except ImportError:
-                    engine, info = load_kokoro_torch(use_cuda)
+                    engine, info = load_kokoro_torch(use_cuda, torch_lang)
                     cached_backend = "torch"
-                    cached_key = key
+                    cached_key = torch_key
                     cached_engine = (engine, info)
                     return cached_backend, engine, info
 
@@ -140,15 +166,17 @@ class KokoroManager(
                     out_path = str(req["out_path"])
                     voice_id = str(req["voice_id"])
                     speed = float(req["speed"])
+                    lang = str(req.get("lang") or "en-us")
+                    torch_lang = str(req.get("torch_lang") or "a")
                     model_path = str(req.get("model_path") or "kokoro.onnx")
                     voices_path = str(req.get("voices_path") or "voices-v1.0.bin")
                     use_cuda = bool(req.get("use_cuda", False))
 
-                    backend, engine, provider_info = get_engine(model_path, voices_path, use_cuda)
+                    backend, engine, provider_info = get_engine(model_path, voices_path, use_cuda, torch_lang)
 
                     import soundfile as sf
                     if backend == "onnx":
-                        samples, sample_rate = engine.create(text, voice=voice_id, speed=speed)
+                        samples, sample_rate = engine.create(text, voice=voice_id, speed=speed, lang=lang)
                         sf.write(out_path, samples, sample_rate)
                     else:
                         import numpy as np
@@ -283,6 +311,27 @@ class KokoroManager(
         if (candidate2.exists()) return candidate2
 
         return candidate1
+    }
+
+    /**
+     * Reads voice IDs embedded inside a Kokoro `.bin` voices archive (zip of `.npy` voice vectors),
+     * or returns `null` if the file does not exist or is not a zip archive.
+     */
+    fun listVoiceIdsFromBin(configuredVoices: String? = null): Set<String>? {
+        val file = resolveVoicesFile(configuredVoices)
+        if (!file.exists() || !file.isFile) return null
+        return try {
+            ZipFile(file).use { zip ->
+                val ids = zip.entries().asSequence()
+                    .filter { !it.isDirectory && it.name.endsWith(".npy") }
+                    .map { it.name.substringAfterLast('/').removeSuffix(".npy") }
+                    .filter { it.isNotBlank() }
+                    .toSortedSet()
+                ids.ifEmpty { null }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**
@@ -507,11 +556,14 @@ sys.exit(1)
 
         workerMutex.withLock {
             try {
+                val (onnxLang, torchLang) = resolveKokoroLang(voice.id)
                 val requestJson = buildWorkerRequestJson(
                     text = text,
                     outPath = outputWav.absolutePath,
                     voiceId = voice.id,
                     speed = speechRate,
+                    lang = onnxLang,
+                    torchLang = torchLang,
                     modelPath = modelFile.absolutePath,
                     voicesPath = voicesFile.absolutePath,
                     useCuda = useCuda
@@ -687,7 +739,7 @@ sys.exit(1)
         if (workerIdleTimeoutMs <= 0L) return
         idleReaperJob?.cancel()
         idleReaperJob = workerScope.launch {
-            delay(workerIdleTimeoutMs)
+            delay(workerIdleTimeoutMs.milliseconds)
             workerMutex.withLock {
                 val current = activeWorker ?: return@withLock
                 if (System.currentTimeMillis() - current.lastUsedAtMs >= workerIdleTimeoutMs) {
@@ -708,16 +760,20 @@ sys.exit(1)
         outPath: String,
         voiceId: String,
         speed: Float,
+        lang: String,
+        torchLang: String,
         modelPath: String,
         voicesPath: String,
         useCuda: Boolean
     ): String {
-        return buildString(text.length + 256) {
+        return buildString(text.length + 288) {
             append('{')
             append("\"text\":").append(jsonString(text)).append(',')
             append("\"out_path\":").append(jsonString(outPath)).append(',')
             append("\"voice_id\":").append(jsonString(voiceId)).append(',')
             append("\"speed\":").append(speed).append(',')
+            append("\"lang\":").append(jsonString(lang)).append(',')
+            append("\"torch_lang\":").append(jsonString(torchLang)).append(',')
             append("\"model_path\":").append(jsonString(modelPath)).append(',')
             append("\"voices_path\":").append(jsonString(voicesPath)).append(',')
             append("\"use_cuda\":").append(useCuda)

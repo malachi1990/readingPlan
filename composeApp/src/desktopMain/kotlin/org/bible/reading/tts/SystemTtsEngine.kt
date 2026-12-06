@@ -8,10 +8,31 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-class SystemTtsEngine {
+/**
+ * Synthesises speech to a WAV file using the operating system's speech engine.
+ *
+ * Every path must produce a file that the app's audio player then plays. An engine must never
+ * speak on its own (e.g. `spd-say` talking straight to speech-dispatcher): such audio bypasses
+ * [org.bible.reading.audio.player.AudioBiblePlayer], so it plays on top of whatever the player
+ * is already playing and cannot be paused, stopped or shown in the player bar.
+ *
+ * @param osNameProvider overridable for tests.
+ * @param commandAvailable overridable for tests; checks whether an executable is on the PATH.
+ * @param processStarter overridable for tests; starts the given command line.
+ */
+class SystemTtsEngine(
+    osNameProvider: () -> String = { System.getProperty("os.name") },
+    private val commandAvailable: ((String) -> Boolean)? = null,
+    private val processStarter: (List<String>) -> Process = { cmd ->
+        ProcessBuilder(cmd)
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+    },
+) {
 
     private val commandAvailableCache = ConcurrentHashMap<String, Boolean>()
-    private val osName = System.getProperty("os.name").lowercase()
+    private val osName = osNameProvider().lowercase()
     private val isWindows = osName.contains("win")
     private val isMac = osName.contains("mac") || osName.contains("darwin")
     private val isLinux = osName.contains("linux") || osName.contains("nix")
@@ -28,52 +49,31 @@ class SystemTtsEngine {
             when {
                 isMac -> {
                     val rate = (175 * speechRate).toInt()
-                    val pb = ProcessBuilder(
-                        "say",
-                        "-r", rate.toString(),
-                        "-o", outputWav.absolutePath,
-                        "--data-format=LEI16@22050",
-                        text
+                    val p = processStarter(
+                        listOf(
+                            "say",
+                            "-r", rate.toString(),
+                            "-o", outputWav.absolutePath,
+                            "--data-format=LEI16@22050",
+                            text
+                        )
                     )
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    val p = pb.start()
                     awaitProcessInterruptibly(p)
                 }
                 isLinux -> {
-                    // Try espeak-ng or espeak to write WAV directly
-                    val command = when {
-                        isCommandAvailable("espeak-ng") -> "espeak-ng"
-                        isCommandAvailable("espeak") -> "espeak"
-                        else -> null
-                    }
-
-                    if (command != null) {
-                        val speed = (160 * speechRate).toInt()
-                        val pb = ProcessBuilder(
-                            command,
-                            "-s", speed.toString(),
-                            "-w", outputWav.absolutePath
+                    val command = linuxWavCommand()
+                        ?: return@withContext Result.failure(
+                            IllegalStateException(LINUX_NO_WAV_ENGINE_MESSAGE)
                         )
-                            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                            .redirectError(ProcessBuilder.Redirect.DISCARD)
-                        val p = pb.start()
-                        awaitProcessInterruptibly(p) {
-                            p.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                                writer.write(text)
-                                writer.flush()
-                            }
+                    val speed = (160 * speechRate).toInt()
+                    val p = processStarter(
+                        listOf(command, "-s", speed.toString(), "-w", outputWav.absolutePath)
+                    )
+                    awaitProcessInterruptibly(p) {
+                        p.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                            writer.write(text)
+                            writer.flush()
                         }
-                    } else {
-                        // spd-say fallback (speaks directly if cannot write WAV)
-                        val pb = ProcessBuilder("spd-say", "-t", "male1", text)
-                            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                            .redirectError(ProcessBuilder.Redirect.DISCARD)
-                        val p = pb.start()
-                        awaitProcessInterruptibly(p)
-                        return@withContext Result.failure(
-                            IllegalStateException("System speech on Linux played via spd-say. For full seekable playback and natural voices, use Piper TTS.")
-                        )
                     }
                 }
                 isWindows -> {
@@ -86,10 +86,7 @@ ${'$'}synth.Speak('${text.replace("'", "''")}')
 ${'$'}synth.Dispose()
                     """.trimIndent()
 
-                    val pb = ProcessBuilder("powershell", "-NoProfile", "-Command", psScript)
-                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    val p = pb.start()
+                    val p = processStarter(listOf("powershell", "-NoProfile", "-Command", psScript))
                     awaitProcessInterruptibly(p)
                 }
             }
@@ -123,7 +120,18 @@ ${'$'}synth.Dispose()
         }
     }
 
+    /**
+     * The Linux command that can write speech to a WAV file, or null if none is installed.
+     * `spd-say` is deliberately not an option: it cannot write a file and speaks directly.
+     */
+    internal fun linuxWavCommand(): String? = when {
+        isCommandAvailable("espeak-ng") -> "espeak-ng"
+        isCommandAvailable("espeak") -> "espeak"
+        else -> null
+    }
+
     private fun isCommandAvailable(cmd: String): Boolean {
+        commandAvailable?.let { return it(cmd) }
         return commandAvailableCache.computeIfAbsent(cmd) {
             try {
                 val p = ProcessBuilder("which", cmd)
@@ -139,5 +147,11 @@ ${'$'}synth.Dispose()
                 false
             }
         }
+    }
+
+    companion object {
+        const val LINUX_NO_WAV_ENGINE_MESSAGE =
+            "System speech on Linux needs espeak-ng (or espeak) installed so audio can be played in the app. " +
+                "Install it (e.g. `sudo apt install espeak-ng`) or switch to Piper TTS in TTS settings."
     }
 }

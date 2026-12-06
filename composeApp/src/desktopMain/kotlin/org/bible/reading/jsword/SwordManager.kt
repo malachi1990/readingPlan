@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import org.bible.reading.dto.Reading
 import org.bible.reading.importer.service.ImportQueueItem
 import org.bible.reading.importer.service.BookImportService
+import org.bible.reading.tts.TtsTextCleaner
 import org.crosswire.jsword.book.Book
 import org.crosswire.jsword.book.BookCategory
 import org.crosswire.jsword.book.BookData
@@ -65,6 +66,35 @@ data class ModuleBook(
     val chapters: List<Int> = (1..chapterCount).toList()
 )
 
+data class RichTextSpan(
+    val text: String,
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false,
+    val isUnderline: Boolean = false,
+    val isSuperscript: Boolean = false,
+    val isSubscript: Boolean = false,
+    val osisId: String? = null,
+    val linkTargetId: String? = null,
+    val isFootnoteRef: Boolean = false,
+    val isFootnoteBackRef: Boolean = false
+)
+
+data class RichParagraph(
+    val spans: List<RichTextSpan>,
+    val osisId: String? = null,
+    val isTitle: Boolean = false
+) {
+    val plainText: String = buildString {
+        for (span in spans) {
+            if (span.isFootnoteRef || span.isFootnoteBackRef) {
+                append('[').append(span.text).append(']')
+            } else {
+                append(span.text)
+            }
+        }
+    }.trim('\r', '\n')
+}
+
 class SwordManager(
     val appDir: File = File(System.getProperty("user.home"), ".bibleReadingPlan").apply {
         if (!exists()) {
@@ -107,10 +137,21 @@ class SwordManager(
             return size > MAX_KEY_CONTENT_CACHE_ENTRIES
         }
     }
+    private val keyRichParagraphsCache = object : LinkedHashMap<String, List<RichParagraph>>(MAX_KEY_CONTENT_CACHE_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<RichParagraph>>): Boolean {
+            return size > MAX_KEY_CONTENT_CACHE_ENTRIES
+        }
+    }
 
     // Observable list of installed books
     val installedBooks = mutableStateListOf<Book>()
     val installedBibles = mutableStateListOf<Book>()
+
+    // Monotonic revisions observed by Compose UI to regenerate module dropdowns and react to uninstallations
+    var installedModulesRevision by mutableStateOf(0L)
+        private set
+    var moduleUninstallRevision by mutableStateOf(0L)
+        private set
 
     private val biblePreferencesFile = File(appDir, BIBLE_PREFERENCES_FILE_NAME)
     private var _selectedBible by mutableStateOf<Book?>(null)
@@ -182,12 +223,19 @@ class SwordManager(
      * Compose state updates on [Dispatchers.Main].
      */
     suspend fun refreshInstalledBooksAsync() {
+        refreshInstalledBooksAsync(markUninstall = false)
+    }
+
+    private suspend fun refreshInstalledBooksAsync(markUninstall: Boolean) {
         val all = withContext(Dispatchers.IO) {
             configureBookPath()
             scanInstalledBooksFromDisk()
         }
         withContext(Dispatchers.Main) {
             applyInstalledBooks(all)
+            if (markUninstall) {
+                moduleUninstallRevision++
+            }
         }
     }
 
@@ -200,6 +248,9 @@ class SwordManager(
         }
         synchronized(keyContentCache) {
             keyContentCache.clear()
+        }
+        synchronized(keyRichParagraphsCache) {
+            keyRichParagraphsCache.clear()
         }
         return try {
             Books.installed().books
@@ -234,6 +285,8 @@ class SwordManager(
                 saveSelectedBibleInitials(fallback.initials)
             }
         }
+
+        installedModulesRevision++
     }
 
     fun close() {
@@ -341,6 +394,9 @@ class SwordManager(
                 }
                 true
             } catch (e: Exception) {
+                if (e is CancellationException) {
+                    ensureActive()
+                }
                 withContext(Dispatchers.Main) {
                     lastOperationMessage = "Failed to install ${book.name}: ${e.message}"
                     isOperationSuccess = false
@@ -370,13 +426,16 @@ class SwordManager(
                     confFile.delete()
                 }
 
-                refreshInstalledBooksAsync()
+                refreshInstalledBooksAsync(markUninstall = true)
                 withContext(Dispatchers.Main) {
                     lastOperationMessage = "Uninstalled ${book.name} (${book.initials})"
                     isOperationSuccess = true
                 }
                 true
             } catch (e: Exception) {
+                if (e is CancellationException) {
+                    ensureActive()
+                }
                 withContext(Dispatchers.Main) {
                     lastOperationMessage = "Failed to uninstall ${book.name}: ${e.message}"
                     isOperationSuccess = false
@@ -387,7 +446,7 @@ class SwordManager(
     }
 
     /**
-     * Imports a book from a local file (EPUB or future supported formats),
+     * Imports a book from a local file (EPUB, PDF, MOBI, or future supported formats),
      * converts it into an OSIS RawGenBook Sword module in ~/.bibleReadingPlan,
      * and refreshes the installed module list.
      */
@@ -423,6 +482,11 @@ class SwordManager(
      * Convenience method specifically for importing PDF files.
      */
     suspend fun importPdf(file: File, onProgress: ((String) -> Unit)? = null): Result<Book> = importBook(file, onProgress)
+
+    /**
+     * Convenience method specifically for importing MOBI files.
+     */
+    suspend fun importMobi(file: File, onProgress: ((String) -> Unit)? = null): Result<Book> = importBook(file, onProgress)
 
     fun isBookInstalled(initials: String): Boolean {
         return installedBooks.any { it.initials.equals(initials, ignoreCase = true) }
@@ -523,8 +587,30 @@ class SwordManager(
     private fun passageCacheKey(book: Book, reference: String): String =
         "ref|${book.initials}|${book.bookMetaData?.location ?: ""}|$reference"
 
+    private fun buildKeyPathIdentifier(key: Key): String {
+        val segments = ArrayList<String>()
+        var curr: Key? = key
+        while (curr != null) {
+            val parent = curr.parent
+            var siblingIdx = -1
+            if (parent != null) {
+                for (i in 0 until parent.childCount) {
+                    if (parent.get(i) === curr) {
+                        siblingIdx = i
+                        break
+                    }
+                }
+            }
+            val label = curr.osisRef.ifBlank { curr.name }
+            segments.add(if (siblingIdx >= 0) "$label#$siblingIdx" else label)
+            curr = parent
+        }
+        segments.reverse()
+        return segments.joinToString("/")
+    }
+
     private fun keyContentCacheKey(book: Book, key: Key): String =
-        "key|${book.initials}|${book.bookMetaData?.location ?: ""}|${key.osisRef.ifBlank { key.name }}"
+        "key|${book.initials}|${book.bookMetaData?.location ?: ""}|${buildKeyPathIdentifier(key)}"
 
     fun getCachedChapter(reading: Reading, book: Book? = selectedBible): ChapterPassage? {
         val targetBook = book ?: selectedBible ?: return null
@@ -543,6 +629,12 @@ class SwordManager(
         if (book == null || key == null) return null
         val cacheKey = keyContentCacheKey(book, key)
         return synchronized(keyContentCache) { keyContentCache[cacheKey] }
+    }
+
+    fun getCachedFormattedKeyParagraphs(book: Book?, key: Key?): List<RichParagraph>? {
+        if (book == null || key == null) return null
+        val cacheKey = keyContentCacheKey(book, key)
+        return synchronized(keyRichParagraphsCache) { keyRichParagraphsCache[cacheKey] }
     }
 
     private fun resolveBibleKey(targetBook: Book, bookName: String, chapterNumber: Int, wholeBookOnly: Boolean = false): Key {
@@ -875,12 +967,12 @@ class SwordManager(
         return result
     }
 
-    fun readKeyContent(book: Book, key: Key): String {
+    fun readKeyContent(book: Book, key: Key, stripDuplicateTitle: Boolean = false): String {
         val cacheKey = keyContentCacheKey(book, key)
-        synchronized(keyContentCache) {
-            keyContentCache[cacheKey]?.let { return it }
+        val cached = synchronized(keyContentCache) {
+            keyContentCache[cacheKey]
         }
-        return try {
+        val raw = cached ?: try {
             val data = BookData(book, key)
             val content = extractFormattedKeyContent(data.osis).trim()
             synchronized(keyContentCache) {
@@ -888,8 +980,262 @@ class SwordManager(
             }
             content
         } catch (e: Exception) {
-            "Error loading content: ${e.message}"
+            return "Error loading content: ${e.message}"
         }
+        return if (stripDuplicateTitle) {
+            TtsTextCleaner.stripDuplicateLeadingTitle(raw, key.name)
+        } else {
+            raw
+        }
+    }
+
+    fun readFormattedKeyParagraphs(book: Book, key: Key, stripDuplicateTitle: Boolean = false): List<RichParagraph> {
+        val cacheKey = keyContentCacheKey(book, key)
+        val cached = synchronized(keyRichParagraphsCache) {
+            keyRichParagraphsCache[cacheKey]
+        }
+        val rawParagraphs = cached ?: try {
+            val data = BookData(book, key)
+            val paragraphs = extractRichParagraphsFromOsisDom(data.osis)
+            synchronized(keyRichParagraphsCache) {
+                keyRichParagraphsCache[cacheKey] = paragraphs
+            }
+            paragraphs
+        } catch (_: Exception) {
+            val fallback = readKeyContent(book, key)
+            if (fallback.isBlank()) {
+                emptyList()
+            } else {
+                fallback.split(Regex("""\r?\n(?:[ \t]*\r?\n)+"""))
+                    .map { it.trim('\r', '\n') }
+                    .filter { it.isNotBlank() }
+                    .map { RichParagraph(spans = listOf(RichTextSpan(text = it))) }
+            }
+        }
+        if (!stripDuplicateTitle || rawParagraphs.size <= 1 || key.name.isBlank()) {
+            return rawParagraphs
+        }
+        val dropCount = TtsTextCleaner.countDuplicateLeadingTitleParagraphs(
+            rawParagraphs.map { it.plainText },
+            key.name
+        )
+        return if (dropCount in 1 until rawParagraphs.size) {
+            rawParagraphs.drop(dropCount)
+        } else {
+            rawParagraphs
+        }
+    }
+
+    private data class SpanStyleState(
+        val isBold: Boolean = false,
+        val isItalic: Boolean = false,
+        val isUnderline: Boolean = false,
+        val isSuperscript: Boolean = false,
+        val isSubscript: Boolean = false,
+        val osisId: String? = null,
+        val linkTargetId: String? = null,
+        val isFootnoteRef: Boolean = false,
+        val isFootnoteBackRef: Boolean = false
+    )
+
+    private fun extractRichParagraphsFromOsisDom(root: Element): List<RichParagraph> {
+        val paragraphs = mutableListOf<RichParagraph>()
+        val looseSpans = mutableListOf<RichTextSpan>()
+
+        fun appendSpan(target: MutableList<RichTextSpan>, text: String, style: SpanStyleState) {
+            if (text.isEmpty()) return
+            val prev = target.lastOrNull()
+            if (prev != null &&
+                prev.isBold == style.isBold &&
+                prev.isItalic == style.isItalic &&
+                prev.isUnderline == style.isUnderline &&
+                prev.isSuperscript == style.isSuperscript &&
+                prev.isSubscript == style.isSubscript &&
+                prev.osisId == style.osisId &&
+                prev.linkTargetId == style.linkTargetId &&
+                prev.isFootnoteRef == style.isFootnoteRef &&
+                prev.isFootnoteBackRef == style.isFootnoteBackRef
+            ) {
+                target[target.lastIndex] = prev.copy(text = prev.text + text)
+            } else {
+                target.add(
+                    RichTextSpan(
+                        text = text,
+                        isBold = style.isBold,
+                        isItalic = style.isItalic,
+                        isUnderline = style.isUnderline,
+                        isSuperscript = style.isSuperscript,
+                        isSubscript = style.isSubscript,
+                        osisId = style.osisId,
+                        linkTargetId = style.linkTargetId,
+                        isFootnoteRef = style.isFootnoteRef,
+                        isFootnoteBackRef = style.isFootnoteBackRef
+                    )
+                )
+            }
+        }
+
+        fun normalizeAndEmitParagraph(spans: MutableList<RichTextSpan>, osisId: String?, isTitle: Boolean) {
+            if (spans.isEmpty()) return
+            while (spans.isNotEmpty()) {
+                val first = spans.first()
+                val trimmed = first.text.trimStart('\r', '\n')
+                if (trimmed.isEmpty()) {
+                    spans.removeAt(0)
+                } else {
+                    if (trimmed != first.text) spans[0] = first.copy(text = trimmed)
+                    break
+                }
+            }
+            while (spans.isNotEmpty()) {
+                val last = spans.last()
+                val trimmed = last.text.trimEnd('\r', '\n')
+                if (trimmed.isEmpty()) {
+                    spans.removeAt(spans.lastIndex)
+                } else {
+                    if (trimmed != last.text) spans[spans.lastIndex] = last.copy(text = trimmed)
+                    break
+                }
+            }
+            val combined = spans.joinToString("") { it.text }
+            if (combined.replace("\u00A0", "").isBlank()) return
+            paragraphs.add(RichParagraph(spans = spans.toList(), osisId = osisId, isTitle = isTitle))
+        }
+
+        fun collectInline(
+            content: Content,
+            target: MutableList<RichTextSpan>,
+            style: SpanStyleState,
+            parentIsContainer: Boolean,
+            afterLb: Boolean
+        ): Boolean {
+            if (content is Text) {
+                var txt = content.text
+                if (parentIsContainer && txt.isBlank()) return false
+                if (afterLb) {
+                    txt = LEADING_AFTER_LB_REGEX.replace(txt, "")
+                    if (txt.isEmpty()) return true
+                }
+                appendSpan(target, txt, style)
+                return false
+            } else if (content is Element) {
+                val name = content.name.lowercase()
+                if (name == "note" || name == "reference") {
+                    val canonical = content.getAttributeValue("canonical")
+                    if (!canonical.toBoolean()) return false
+                }
+                if (name == "lb") {
+                    appendSpan(target, "\n", style)
+                    return true
+                }
+
+                val nextStyle = when (name) {
+                    "hi" -> when (content.getAttributeValue("type")?.lowercase()) {
+                        "bold", "b" -> style.copy(isBold = true)
+                        "italic", "i", "emphasis" -> style.copy(isItalic = true)
+                        "underline", "u" -> style.copy(isUnderline = true)
+                        "super", "sup" -> style.copy(isSuperscript = true)
+                        "sub" -> style.copy(isSubscript = true)
+                        else -> style
+                    }
+                    "reference" -> {
+                        val refType = content.getAttributeValue("type")?.lowercase()
+                        val targetId = content.getAttributeValue("osisRef")?.takeIf { it.isNotBlank() }
+                        val refOsisId = content.getAttributeValue("osisID")?.takeIf { it.isNotBlank() } ?: style.osisId
+                        style.copy(
+                            osisId = refOsisId,
+                            linkTargetId = targetId ?: style.linkTargetId,
+                            isFootnoteRef = style.isFootnoteRef || refType == "x-footnote",
+                            isFootnoteBackRef = style.isFootnoteBackRef || refType == "x-footnote-back"
+                        )
+                    }
+                    else -> style
+                }
+
+                val isLineBlock = name == "item" || name == "row"
+                val isContainer = name == "list" || name == "table" || name == "row"
+                if (isLineBlock && target.isNotEmpty() && !target.last().text.endsWith('\n')) {
+                    appendSpan(target, "\n", SpanStyleState())
+                }
+                var childAfterLb = false
+                for (child in content.content) {
+                    childAfterLb = collectInline(child, target, nextStyle, isContainer, childAfterLb)
+                }
+                if (isLineBlock && target.isNotEmpty() && !target.last().text.endsWith('\n')) {
+                    appendSpan(target, "\n", SpanStyleState())
+                }
+                if (name == "cell") {
+                    val lastText = target.lastOrNull()?.text.orEmpty()
+                    if (lastText.isEmpty() || !lastText.endsWith('\t')) {
+                        appendSpan(target, "\t", SpanStyleState())
+                    }
+                }
+            }
+            return false
+        }
+
+        fun containsNestedParagraphBlock(el: Element): Boolean {
+            for (child in el.children) {
+                val n = child.name.lowercase()
+                if (n == "p" || n == "title" || n == "list" || n == "table" || n == "div") return true
+                if (n == "q" && containsNestedParagraphBlock(child)) return true
+            }
+            return false
+        }
+
+        fun walkTop(content: Content, parentIsContainer: Boolean, afterLb: Boolean): Boolean {
+            if (content is Text) {
+                var txt = content.text
+                if (parentIsContainer && txt.isBlank()) return false
+                if (afterLb) {
+                    txt = LEADING_AFTER_LB_REGEX.replace(txt, "")
+                    if (txt.isEmpty()) return true
+                }
+                appendSpan(looseSpans, txt, SpanStyleState())
+                return false
+            } else if (content is Element) {
+                val name = content.name.lowercase()
+                if (name == "note" || name == "reference") {
+                    val canonical = content.getAttributeValue("canonical")
+                    if (!canonical.toBoolean()) return false
+                }
+                if (name == "lb") {
+                    appendSpan(looseSpans, "\n", SpanStyleState())
+                    return true
+                }
+
+                val isParagraphBlock = name == "p" || name == "title" || name == "list" || name == "table" ||
+                    (name == "q" && !containsNestedParagraphBlock(content))
+                if (isParagraphBlock) {
+                    if (looseSpans.isNotEmpty()) {
+                        normalizeAndEmitParagraph(looseSpans, osisId = null, isTitle = false)
+                        looseSpans.clear()
+                    }
+                    val pSpans = mutableListOf<RichTextSpan>()
+                    val pOsisId = content.getAttributeValue("osisID")?.takeIf { it.isNotBlank() }
+                    val isContainer = name == "list" || name == "table"
+                    var childAfterLb = false
+                    for (child in content.content) {
+                        childAfterLb = collectInline(child, pSpans, SpanStyleState(), isContainer, childAfterLb)
+                    }
+                    normalizeAndEmitParagraph(pSpans, osisId = pOsisId, isTitle = (name == "title"))
+                    return false
+                }
+
+                val isContainer = name == "osis" || name == "osistext" || name == "body" || name == "div" || name == "q"
+                var childAfterLb = false
+                for (child in content.content) {
+                    childAfterLb = walkTop(child, isContainer, childAfterLb)
+                }
+            }
+            return false
+        }
+
+        walkTop(root, parentIsContainer = true, afterLb = false)
+        if (looseSpans.isNotEmpty()) {
+            normalizeAndEmitParagraph(looseSpans, osisId = null, isTitle = false)
+        }
+        return paragraphs
     }
 
     /**
@@ -937,6 +1283,20 @@ class SwordManager(
                 val canonical = content.getAttributeValue("canonical")
                 if (!canonical.toBoolean()) {
                     return false
+                }
+                if (name == "reference") {
+                    val refType = content.getAttributeValue("type")?.lowercase()
+                    if (refType == "x-footnote" || refType == "x-footnote-back") {
+                        val refSb = StringBuilder()
+                        for (child in content.content) {
+                            extractFormattedNode(child, refSb, parentIsContainer = false, afterLb = false)
+                        }
+                        val label = refSb.toString().trim()
+                        if (label.isNotEmpty()) {
+                            sb.append('[').append(label).append(']')
+                        }
+                        return false
+                    }
                 }
             }
 

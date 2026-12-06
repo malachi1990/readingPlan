@@ -15,6 +15,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
@@ -151,13 +153,17 @@ class PiperManager(private val appDir: File) {
     }
 
     /**
-     * Checks if a voice model and its configuration file are fully downloaded.
+     * Checks if a voice model and its configuration file are fully downloaded and compatible
+     * with the standalone Piper binary.
      */
     fun isVoiceDownloaded(voice: TtsVoice): Boolean {
         if (voice.modelFileName.isBlank() || voice.configFileName.isBlank()) return false
         val model = File(voicesDir, voice.modelFileName)
         val config = File(voicesDir, voice.configFileName)
-        return model.exists() && model.length() > 1024 && config.exists() && config.length() > 10
+        if (!model.exists() || model.length() <= 1024 || !config.exists() || config.length() <= 10) {
+            return false
+        }
+        return isVoiceConfigCompatible(config)
     }
 
     /**
@@ -192,9 +198,20 @@ class PiperManager(private val appDir: File) {
                     }
                 }
 
-                tempModel.renameTo(modelFile)
                 if (tempConfig.exists()) {
-                    tempConfig.renameTo(configFile)
+                    if (!isVoiceConfigCompatible(tempConfig)) {
+                        tempModel.delete()
+                        tempConfig.delete()
+                        return@withLock Result.failure(
+                            IllegalStateException("Downloaded config for ${voice.name} uses multi-codepoint phonemes incompatible with this Piper binary.")
+                        )
+                    }
+                    if (!replaceFile(tempConfig, configFile)) {
+                        throw IllegalStateException("Failed to install downloaded voice config ${configFile.name}")
+                    }
+                }
+                if (!replaceFile(tempModel, modelFile)) {
+                    throw IllegalStateException("Failed to install downloaded voice model ${modelFile.name}")
                 }
 
                 onProgress(1.0f)
@@ -239,6 +256,11 @@ class PiperManager(private val appDir: File) {
         val configFile = File(voicesDir, voice.configFileName)
         if (!modelFile.exists()) {
             return@withContext Result.failure(IllegalStateException("Voice model ${voice.name} is not downloaded."))
+        }
+        if (configFile.exists() && !isVoiceConfigCompatible(configFile)) {
+            return@withContext Result.failure(
+                IllegalStateException("Voice ${voice.name} has an incompatible Piper 1.5+ config. Please re-download the voice.")
+            )
         }
 
         outputWav.parentFile?.mkdirs()
@@ -448,5 +470,214 @@ class PiperManager(private val appDir: File) {
                 entry = zipIn.nextEntry
             }
         }
+    }
+
+    private fun replaceFile(source: File, target: File): Boolean {
+        return try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            true
+        } catch (_: Exception) {
+            if (target.exists() && !target.delete()) return false
+            source.renameTo(target)
+        }
+    }
+
+    fun isVoiceConfigCompatible(configFile: File): Boolean {
+        return try {
+            isVoiceConfigCompatibleText(configFile.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal companion object {
+        /**
+         * The standalone C++ Piper binary (2023.11.14-2) requires every key in `phoneme_id_map`
+         * to be a single Unicode codepoint and does not support Piper 1.5+ `vowel_clusters`.
+         */
+        fun isVoiceConfigCompatibleText(configJson: String): Boolean {
+            return try {
+                PiperConfigCompatibilityParser(configJson).isCompatible()
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+}
+
+private class PiperConfigCompatibilityParser(private val s: String) {
+    private var pos = 0
+
+    fun isCompatible(): Boolean {
+        skipWhitespace()
+        expect('{')
+        skipWhitespace()
+        if (peek() == '}') {
+            pos++
+            return true
+        }
+        while (true) {
+            skipWhitespace()
+            val key = readString()
+            skipWhitespace()
+            expect(':')
+            skipWhitespace()
+            when (key) {
+                "phoneme_id_map" -> if (!checkPhonemeIdMap()) return false
+                "vowel_clusters" -> if (isNonEmptyArray()) return false
+                else -> skipValue()
+            }
+            skipWhitespace()
+            when (val ch = nextChar()) {
+                ',' -> continue
+                '}' -> break
+                else -> error("Unexpected char '$ch' in root object")
+            }
+        }
+        return true
+    }
+
+    private fun checkPhonemeIdMap(): Boolean {
+        expect('{')
+        skipWhitespace()
+        if (peek() == '}') {
+            pos++
+            return true
+        }
+        while (true) {
+            skipWhitespace()
+            val phoneme = readString()
+            if (phoneme.codePointCount(0, phoneme.length) != 1) {
+                return false
+            }
+            skipWhitespace()
+            expect(':')
+            skipWhitespace()
+            skipValue()
+            skipWhitespace()
+            when (val ch = nextChar()) {
+                ',' -> continue
+                '}' -> return true
+                else -> error("Unexpected char '$ch' in phoneme_id_map")
+            }
+        }
+    }
+
+    private fun isNonEmptyArray(): Boolean {
+        if (peek() != '[') {
+            skipValue()
+            return false
+        }
+        pos++
+        skipWhitespace()
+        if (peek() == ']') {
+            pos++
+            return false
+        }
+        return true
+    }
+
+    private fun skipValue() {
+        skipWhitespace()
+        when (val ch = peek()) {
+            '{' -> {
+                pos++
+                skipWhitespace()
+                if (peek() == '}') {
+                    pos++
+                    return
+                }
+                while (true) {
+                    skipWhitespace()
+                    readString()
+                    skipWhitespace()
+                    expect(':')
+                    skipValue()
+                    skipWhitespace()
+                    when (val sep = nextChar()) {
+                        ',' -> continue
+                        '}' -> return
+                        else -> error("Unexpected char '$sep' in object")
+                    }
+                }
+            }
+            '[' -> {
+                pos++
+                skipWhitespace()
+                if (peek() == ']') {
+                    pos++
+                    return
+                }
+                while (true) {
+                    skipValue()
+                    skipWhitespace()
+                    when (val sep = nextChar()) {
+                        ',' -> continue
+                        ']' -> return
+                        else -> error("Unexpected char '$sep' in array")
+                    }
+                }
+            }
+            '"' -> {
+                readString()
+            }
+            else -> {
+                if (ch !in '0'..'9' && ch != '-' && ch != 't' && ch != 'f' && ch != 'n') {
+                    error("Unexpected value char '$ch'")
+                }
+                while (pos < s.length && s[pos] !in charArrayOf(',', '}', ']', ' ', '\t', '\r', '\n')) {
+                    pos++
+                }
+            }
+        }
+    }
+
+    private fun readString(): String {
+        expect('"')
+        val sb = StringBuilder()
+        while (true) {
+            val ch = nextChar()
+            if (ch == '"') return sb.toString()
+            if (ch == '\\') {
+                when (val esc = nextChar()) {
+                    '"', '\\', '/' -> sb.append(esc)
+                    'b' -> sb.append('\b')
+                    'f' -> sb.append('\u000C')
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    'u' -> {
+                        if (pos + 4 > s.length) error("Truncated unicode escape")
+                        val hex = s.substring(pos, pos + 4)
+                        sb.append(hex.toInt(16).toChar())
+                        pos += 4
+                    }
+                    else -> error("Invalid escape '\\$esc'")
+                }
+            } else {
+                sb.append(ch)
+            }
+        }
+    }
+
+    private fun skipWhitespace() {
+        while (pos < s.length && s[pos].isWhitespace()) {
+            pos++
+        }
+    }
+
+    private fun peek(): Char {
+        if (pos >= s.length) error("Unexpected EOF")
+        return s[pos]
+    }
+
+    private fun nextChar(): Char {
+        if (pos >= s.length) error("Unexpected EOF")
+        return s[pos++]
+    }
+
+    private fun expect(expected: Char) {
+        val actual = nextChar()
+        if (actual != expected) error("Expected '$expected' but got '$actual'")
     }
 }
