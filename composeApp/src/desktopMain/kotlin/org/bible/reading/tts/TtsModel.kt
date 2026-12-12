@@ -42,7 +42,7 @@ data class TtsVoice(
 
 object TtsVoiceCatalog {
     // Keep Piper models pinned to v1.0.0 so configs stay single-codepoint compatible with Piper 2023.11.14-2.
-    private const val PIPER_V1_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
+    const val DEFAULT_PIPER_V1_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0"
 
     private fun encodeUrlSegment(segment: String): String =
         if (segment.all { it.code in 0x20..0x7E && it != ' ' }) {
@@ -77,8 +77,8 @@ object TtsVoiceCatalog {
             quality = quality,
             modelFileName = modelFileName,
             configFileName = configFileName,
-            downloadUrl = "$PIPER_V1_BASE_URL/$urlPath",
-            configDownloadUrl = "$PIPER_V1_BASE_URL/$urlPath.json",
+            downloadUrl = "$DEFAULT_PIPER_V1_BASE_URL/$urlPath",
+            configDownloadUrl = "$DEFAULT_PIPER_V1_BASE_URL/$urlPath.json",
             description = description,
             sizeMb = sizeMb
         )
@@ -382,8 +382,14 @@ data class TtsPreferences(
     val speechRate: Float = 1.0f,
     val sentenceSilence: Float = 0.2f,
     val autoDownloadVoice: Boolean = true,
-    val kokoroPythonPath: String = "",
     val kokoroBinaryPath: String = "",
     val kokoroVoicesPath: String = "",
-    val kokoroUseCuda: Boolean = false
+    val kokoroUseCuda: Boolean = false,
+    val customDownloadDir: String = "",
+    val piperBinaryDownloadUrl: String = "",
+    val piperVoicesBaseUrl: String = "",
+    val kokoroModelUrl: String = "",
+    val kokoroVoicesUrl: String = "",
+    val kokoroCpuRuntimeUrl: String = "",
+    val kokoroCudaRuntimeUrl: String = ""
 )

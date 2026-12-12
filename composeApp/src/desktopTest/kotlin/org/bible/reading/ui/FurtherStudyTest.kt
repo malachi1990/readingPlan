@@ -75,6 +75,7 @@ class FurtherStudyTest {
         assertEquals("Bible Reading plan", MainAppTab.READING_PLAN.title)
         assertEquals("Further Study", MainAppTab.FURTHER_STUDY.title)
         assertEquals("Notes", MainAppTab.MANAGE_NOTES.title)
+        assertEquals("TTS Management", MainAppTab.TTS_MANAGEMENT.title)
     }
 
     @Test
@@ -87,6 +88,9 @@ class FurtherStudyTest {
 
         state.currentTab = MainAppTab.MANAGE_NOTES
         assertEquals(MainAppTab.MANAGE_NOTES, state.currentTab)
+
+        state.currentTab = MainAppTab.TTS_MANAGEMENT
+        assertEquals(MainAppTab.TTS_MANAGEMENT, state.currentTab)
 
         state.currentTab = MainAppTab.READING_PLAN
         assertEquals(MainAppTab.READING_PLAN, state.currentTab)

@@ -34,7 +34,8 @@ import javax.sound.sampled.AudioSystem
 class TtsService(
     val appDir: File,
     scope: CoroutineScope? = null,
-    val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES
+    val maxCacheBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    private val autoDownloadKokoroOnSelect: Boolean = true
 ) {
     private val ownsScope: Boolean = scope == null
     private val scope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -50,12 +51,20 @@ class TtsService(
     var preferences by mutableStateOf(preferencesManager.loadPreferences())
         private set
 
-    val piperManager = PiperManager(appDir)
-    val kokoroManager = KokoroManager(appDir)
+    fun resolveTtsDownloadDir(customDir: String = preferences.customDownloadDir): File {
+        val trimmed = customDir.trim()
+        return if (trimmed.isNotBlank()) File(trimmed) else File(appDir, "tts")
+    }
+
+    val piperManager = PiperManager(appDir) { resolveTtsDownloadDir() }
+    val kokoroManager = KokoroManager(appDir, ttsDirProvider = { resolveTtsDownloadDir() })
     val systemTtsEngine = SystemTtsEngine()
 
     val cacheDir = File(File(appDir, "tts"), "cache").apply { mkdirs() }
     private val cacheLock = Any()
+
+    internal var directSynthesizerOverride: (suspend (text: String, targetMp3File: File, voice: TtsVoice) -> Result<File>)? = null
+    val audioLibrary: TtsAudioLibrary by lazy { TtsAudioLibrary(this) }
 
     // Observable states for UI feedback
     var isSynthesizing by mutableStateOf(false)
@@ -77,6 +86,8 @@ class TtsService(
         private set
 
     private var activeJob: Job? = null
+    private var downloadJob: Job? = null
+    private var downloadingEngineType: TtsEngineType? = null
     private val activeQueueJobs = Collections.synchronizedSet(mutableSetOf<Job>())
     private val queueMutex = Mutex()
 
@@ -85,14 +96,27 @@ class TtsService(
         preferencesManager.savePreferences(newPrefs)
     }
 
-    fun setEngine(engine: TtsEngineType) {
+    fun setEngine(engine: TtsEngineType, autoDownloadKokoro: Boolean = autoDownloadKokoroOnSelect) {
         val previousEngine = preferences.selectedEngine
         val voices = TtsVoiceCatalog.getVoicesForEngine(engine)
         val newVoice = voices.firstOrNull()?.id ?: preferences.selectedVoiceId
         updatePreferences(preferences.copy(selectedEngine = engine, selectedVoiceId = newVoice))
-        if (previousEngine == TtsEngineType.KOKORO && engine != TtsEngineType.KOKORO && kokoroManager.isWorkerRunning) {
+        if (previousEngine == TtsEngineType.KOKORO && engine != TtsEngineType.KOKORO) {
+            if (isDownloading && downloadingEngineType == TtsEngineType.KOKORO) {
+                cancelDownload()
+            }
+            if (kokoroManager.isWorkerRunning) {
+                scope.launch {
+                    kokoroManager.shutdownWorker()
+                }
+            }
+        }
+        if (engine == TtsEngineType.KOKORO && autoDownloadKokoro) {
+            val activeVoice = getActiveVoice()
             scope.launch {
-                kokoroManager.shutdownWorker()
+                if (!isVoiceReadyAsync(activeVoice) && !isDownloading) {
+                    downloadVoiceAsync(activeVoice)
+                }
             }
         }
     }
@@ -109,11 +133,6 @@ class TtsService(
         updatePreferences(preferences.copy(sentenceSilence = silence.coerceIn(0.0f, 0.8f)))
     }
 
-    fun setKokoroPythonPath(path: String) {
-        updatePreferences(preferences.copy(kokoroPythonPath = path.trim()))
-        kokoroManager.invalidateCache()
-    }
-
     fun setKokoroBinaryPath(path: String) {
         updatePreferences(preferences.copy(kokoroBinaryPath = path.trim()))
         kokoroManager.invalidateCache()
@@ -124,8 +143,96 @@ class TtsService(
         kokoroManager.invalidateCache()
     }
 
-    fun setKokoroUseCuda(useCuda: Boolean) {
+    fun setKokoroUseCuda(useCuda: Boolean, autoDownloadIfKokoroSelected: Boolean = false) {
+        val changed = preferences.kokoroUseCuda != useCuda
         updatePreferences(preferences.copy(kokoroUseCuda = useCuda))
+        kokoroManager.invalidateCache()
+        if (changed) {
+            if (kokoroManager.isWorkerRunning) {
+                scope.launch {
+                    kokoroManager.shutdownWorker()
+                }
+            }
+            if (autoDownloadIfKokoroSelected && preferences.selectedEngine == TtsEngineType.KOKORO) {
+                if (isDownloading && downloadingEngineType == TtsEngineType.KOKORO) {
+                    downloadJob?.cancel()
+                }
+                val activeVoice = getActiveVoice()
+                scope.launch {
+                    if (!isVoiceReadyAsync(activeVoice) && !isDownloading) {
+                        downloadVoiceAsync(activeVoice)
+                    }
+                }
+            }
+        }
+    }
+
+    fun setCustomDownloadDir(path: String) {
+        val trimmed = path.trim()
+        val changed = preferences.customDownloadDir != trimmed
+        updatePreferences(preferences.copy(customDownloadDir = trimmed))
+        if (changed) {
+            piperManager.invalidateCache()
+            kokoroManager.invalidateCache()
+            if (kokoroManager.isWorkerRunning) {
+                scope.launch {
+                    kokoroManager.shutdownWorker()
+                }
+            }
+            audioLibrary.reloadFromStorage()
+        }
+    }
+
+    fun setPiperBinaryDownloadUrl(url: String) {
+        updatePreferences(preferences.copy(piperBinaryDownloadUrl = url.trim()))
+    }
+
+    fun setPiperVoicesBaseUrl(url: String) {
+        updatePreferences(preferences.copy(piperVoicesBaseUrl = url.trim()))
+    }
+
+    fun setKokoroModelUrl(url: String) {
+        updatePreferences(preferences.copy(kokoroModelUrl = url.trim()))
+    }
+
+    fun setKokoroVoicesUrl(url: String) {
+        updatePreferences(preferences.copy(kokoroVoicesUrl = url.trim()))
+    }
+
+    fun setKokoroCpuRuntimeUrl(url: String) {
+        updatePreferences(preferences.copy(kokoroCpuRuntimeUrl = url.trim()))
+    }
+
+    fun setKokoroCudaRuntimeUrl(url: String) {
+        updatePreferences(preferences.copy(kokoroCudaRuntimeUrl = url.trim()))
+    }
+
+    fun resetAdvancedDownloadSettings() {
+        updatePreferences(
+            preferences.copy(
+                customDownloadDir = "",
+                piperBinaryDownloadUrl = "",
+                piperVoicesBaseUrl = "",
+                kokoroModelUrl = "",
+                kokoroVoicesUrl = "",
+                kokoroCpuRuntimeUrl = "",
+                kokoroCudaRuntimeUrl = "",
+                kokoroBinaryPath = "",
+                kokoroVoicesPath = ""
+            )
+        )
+        piperManager.invalidateCache()
+        kokoroManager.invalidateCache()
+        if (kokoroManager.isWorkerRunning) {
+            scope.launch {
+                kokoroManager.shutdownWorker()
+            }
+        }
+        audioLibrary.reloadFromStorage()
+    }
+
+    fun cancelDownload() {
+        downloadJob?.cancel()
     }
 
     fun getActiveVoice(): TtsVoice {
@@ -140,9 +247,9 @@ class TtsService(
         return when (voice.engineType) {
             TtsEngineType.PIPER -> piperManager.isBinaryInstalled() && piperManager.isVoiceDownloaded(voice)
             TtsEngineType.KOKORO -> kokoroManager.isAvailable(
-                configuredPython = preferences.kokoroPythonPath,
                 configuredModel = preferences.kokoroBinaryPath,
-                configuredVoices = preferences.kokoroVoicesPath
+                configuredVoices = preferences.kokoroVoicesPath,
+                useCuda = preferences.kokoroUseCuda
             )
             TtsEngineType.SYSTEM -> true
         }
@@ -156,17 +263,42 @@ class TtsService(
      * Downloads Piper engine (if needed) and voice model in background.
      */
     fun downloadVoiceAsync(voice: TtsVoice, onComplete: ((Boolean) -> Unit)? = null): Job {
-        return scope.launch {
+        downloadJob?.cancel()
+        val job = scope.launch {
             isDownloading = true
             downloadingVoiceId = voice.id
+            downloadingEngineType = voice.engineType
             downloadProgress = 0f
             statusMessage = "Preparing ${voice.name}..."
 
             try {
-                if (voice.engineType == TtsEngineType.PIPER) {
+                if (voice.engineType == TtsEngineType.KOKORO) {
+                    val useCuda = preferences.kokoroUseCuda
+                    val runtimeLabel = if (useCuda) "CUDA GPU runtime" else "CPU runtime"
+                    statusMessage = "Downloading Kokoro model, phonemizer & $runtimeLabel..."
+                    val modelRes = kokoroManager.downloadModelAndVoices(
+                        piperManager = piperManager,
+                        useCuda = useCuda,
+                        customModelUrl = preferences.kokoroModelUrl,
+                        customVoicesUrl = preferences.kokoroVoicesUrl,
+                        customCpuRuntimeUrl = preferences.kokoroCpuRuntimeUrl,
+                        customCudaRuntimeUrl = preferences.kokoroCudaRuntimeUrl,
+                        customPiperBinaryUrl = preferences.piperBinaryDownloadUrl
+                    ) { frac ->
+                        downloadProgress = frac
+                    }
+                    if (modelRes.isFailure) {
+                        statusMessage = "Failed to download Kokoro: ${modelRes.exceptionOrNull()?.message}"
+                        isDownloading = false
+                        onComplete?.invoke(false)
+                        return@launch
+                    }
+                } else if (voice.engineType == TtsEngineType.PIPER) {
                     if (!piperManager.isBinaryInstalled()) {
                         statusMessage = "Downloading Piper engine binary..."
-                        val binRes = piperManager.downloadBinary { frac ->
+                        val binRes = piperManager.downloadBinary(
+                            customUrl = preferences.piperBinaryDownloadUrl
+                        ) { frac ->
                             downloadProgress = frac * 0.35f
                         }
                         if (binRes.isFailure) {
@@ -178,7 +310,10 @@ class TtsService(
                     }
 
                     statusMessage = "Downloading neural voice ${voice.name}..."
-                    val voiceRes = piperManager.downloadVoice(voice) { frac ->
+                    val voiceRes = piperManager.downloadVoice(
+                        voice = voice,
+                        customVoicesBaseUrl = preferences.piperVoicesBaseUrl
+                    ) { frac ->
                         downloadProgress = 0.35f + (frac * 0.65f)
                     }
 
@@ -194,6 +329,8 @@ class TtsService(
                 downloadProgress = 1f
                 onComplete?.invoke(true)
             } catch (ce: CancellationException) {
+                statusMessage = "Download cancelled."
+                onComplete?.invoke(false)
                 throw ce
             } catch (e: Exception) {
                 statusMessage = "Error: ${e.message}"
@@ -201,27 +338,33 @@ class TtsService(
             } finally {
                 isDownloading = false
                 downloadingVoiceId = null
+                downloadingEngineType = null
             }
         }
+        downloadJob = job
+        return job
     }
 
     /**
      * Core synthesis logic with disk-based 128kbps MP3 audio caching.
      */
+    fun computeAudioCacheKey(textToSpeak: String, voice: TtsVoice = getActiveVoice()): String {
+        val speed = preferences.speechRate
+        val silence = preferences.sentenceSilence
+        return hashText(
+            "mp3_${TtsMp3Encoder.DEFAULT_BITRATE_KBPS}:${preferences.selectedEngine.id}:${voice.id}:$speed:$silence:" +
+                "${preferences.kokoroUseCuda}:${preferences.kokoroBinaryPath}:$textToSpeak"
+        )
+    }
+
     suspend fun synthesizeAudio(
         textToSpeak: String,
         trackTitle: String,
         voiceOverride: TtsVoice? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         val voice = voiceOverride ?: getActiveVoice()
-        val speed = preferences.speechRate
-        val silence = preferences.sentenceSilence
-
         // Calculate cache key incorporating output format (mp3_128), engine, speed, silence, and kokoro options
-        val cacheKey = hashText(
-            "mp3_${TtsMp3Encoder.DEFAULT_BITRATE_KBPS}:${preferences.selectedEngine.id}:${voice.id}:$speed:$silence:" +
-            "${preferences.kokoroUseCuda}:${preferences.kokoroBinaryPath}:$textToSpeak"
-        )
+        val cacheKey = computeAudioCacheKey(textToSpeak, voice)
         val cachedFile = File(cacheDir, "$cacheKey.mp3")
 
         synchronized(cacheLock) {
@@ -231,21 +374,103 @@ class TtsService(
             }
         }
 
+        val res = synthesizeRawToMp3(
+            textToSpeak = textToSpeak,
+            targetMp3File = cachedFile,
+            voice = voice,
+            moveIntoTargetWithCacheLock = true
+        )
+        res
+    }
+
+    /**
+     * If [passage] already has a cached MP3 in [cacheDir] (e.g. generated previously in Further Study),
+     * registers it in [audioLibrary] if not already present so it appears in TTS Management.
+     */
+    suspend fun syncCachedPassageIfPresent(book: Book, passage: ChapterPassage) = withContext(Dispatchers.IO) {
+        if (passage.fullText.isBlank() || passage.chapterNumber <= 0) return@withContext
+        val speechText = TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText)
+        if (speechText.isBlank()) return@withContext
+        val voice = getActiveVoice()
+        val cacheKey = computeAudioCacheKey(speechText, voice)
+        val cachedFile = File(cacheDir, "$cacheKey.mp3")
+        val existsInCache = synchronized(cacheLock) { cachedFile.isFile && cachedFile.length() > 256L }
+        if (existsInCache) {
+            audioLibrary.recordPassageAudio(book, passage, cachedFile, voice, onlyIfMissing = true)
+        }
+    }
+
+    /**
+     * If a section from [book] already has a cached MP3 in [cacheDir], registers it in [audioLibrary].
+     */
+    suspend fun syncCachedSectionIfPresent(
+        book: Book,
+        sectionTitle: String,
+        subtitle: String,
+        content: String,
+        sectionIndex: Int = -1
+    ) = withContext(Dispatchers.IO) {
+        if (content.isBlank() && sectionTitle.isBlank()) return@withContext
+        val speechText = TtsTextCleaner.formatSectionForSpeech(sectionTitle, subtitle, content)
+        if (speechText.isBlank()) return@withContext
+        val voice = getActiveVoice()
+        val cacheKey = computeAudioCacheKey(speechText, voice)
+        val cachedFile = File(cacheDir, "$cacheKey.mp3")
+        val existsInCache = synchronized(cacheLock) { cachedFile.isFile && cachedFile.length() > 256L }
+        if (existsInCache) {
+            audioLibrary.recordSectionAudio(book, sectionTitle, sectionIndex, cachedFile, voice, onlyIfMissing = true)
+        }
+    }
+
+    /**
+     * Synthesizes speech directly to [targetMp3File] (128kbps MP3) without storing in or evicting [cacheDir].
+     */
+    suspend fun synthesizeToDirectMp3File(
+        textToSpeak: String,
+        targetMp3File: File,
+        voiceOverride: TtsVoice? = null
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val voice = voiceOverride ?: getActiveVoice()
+        synthesizeRawToMp3(
+            textToSpeak = textToSpeak,
+            targetMp3File = targetMp3File,
+            voice = voice,
+            moveIntoTargetWithCacheLock = false
+        )
+    }
+
+    private suspend fun synthesizeRawToMp3(
+        textToSpeak: String,
+        targetMp3File: File,
+        voice: TtsVoice,
+        moveIntoTargetWithCacheLock: Boolean
+    ): Result<File> = withContext(Dispatchers.IO) {
+        directSynthesizerOverride?.let { overrideFn ->
+            return@withContext overrideFn(textToSpeak, targetMp3File, voice)
+        }
+        val speed = preferences.speechRate
+        val silence = preferences.sentenceSilence
         val uniqueId = UUID.randomUUID().toString().take(8)
-        val tempWavFile = File(cacheDir, "$cacheKey.$uniqueId.tmp.wav")
-        val tempMp3File = File(cacheDir, "$cacheKey.$uniqueId.tmp.mp3")
+        val tempDir = if (moveIntoTargetWithCacheLock) cacheDir else (targetMp3File.parentFile ?: cacheDir).apply { mkdirs() }
+        val baseName = targetMp3File.nameWithoutExtension.take(40).ifBlank { "tts" }
+        val tempWavFile = File(tempDir, "$baseName.$uniqueId.tmp.wav")
+        val tempMp3File = File(tempDir, "$baseName.$uniqueId.tmp.mp3")
 
         try {
+            targetMp3File.parentFile?.mkdirs()
             val result = when (voice.engineType) {
                 TtsEngineType.PIPER -> {
                     if (!piperManager.isBinaryInstalled()) {
-                        val dlBin = piperManager.downloadBinary()
+                        val dlBin = piperManager.downloadBinary(customUrl = preferences.piperBinaryDownloadUrl)
                         if (dlBin.isFailure) {
                             return@withContext Result.failure(dlBin.exceptionOrNull() ?: Exception("Piper binary not ready"))
                         }
                     }
                     if (!piperManager.isVoiceDownloaded(voice)) {
-                        val dlVoice = piperManager.downloadVoice(voice)
+                        val dlVoice = piperManager.downloadVoice(
+                            voice = voice,
+                            customVoicesBaseUrl = preferences.piperVoicesBaseUrl
+                        )
                         if (dlVoice.isFailure) {
                             return@withContext Result.failure(dlVoice.exceptionOrNull() ?: Exception("Voice model not downloaded"))
                         }
@@ -253,12 +478,31 @@ class TtsService(
                     piperManager.synthesize(textToSpeak, tempWavFile, voice, speed, silence)
                 }
                 TtsEngineType.KOKORO -> {
+                    val isReady = kokoroManager.isAvailable(
+                        configuredModel = preferences.kokoroBinaryPath,
+                        configuredVoices = preferences.kokoroVoicesPath,
+                        useCuda = preferences.kokoroUseCuda
+                    )
+                    if (!isReady && preferences.autoDownloadVoice && autoDownloadKokoroOnSelect) {
+                        val dlKokoro = kokoroManager.downloadModelAndVoices(
+                            piperManager = piperManager,
+                            useCuda = preferences.kokoroUseCuda,
+                            customModelUrl = preferences.kokoroModelUrl,
+                            customVoicesUrl = preferences.kokoroVoicesUrl,
+                            customCpuRuntimeUrl = preferences.kokoroCpuRuntimeUrl,
+                            customCudaRuntimeUrl = preferences.kokoroCudaRuntimeUrl,
+                            customPiperBinaryUrl = preferences.piperBinaryDownloadUrl
+                        )
+                        if (dlKokoro.isFailure) {
+                            return@withContext Result.failure(dlKokoro.exceptionOrNull() ?: Exception("Kokoro assets not ready"))
+                        }
+                    }
                     kokoroManager.synthesize(
                         text = textToSpeak,
                         outputWav = tempWavFile,
                         voice = voice,
                         speechRate = speed,
-                        configuredPython = preferences.kokoroPythonPath,
+                        sentenceSilence = silence,
                         configuredModel = preferences.kokoroBinaryPath,
                         configuredVoices = preferences.kokoroVoicesPath,
                         useCuda = preferences.kokoroUseCuda
@@ -280,20 +524,33 @@ class TtsService(
                     }
                 }
                 if (encodeResult.isSuccess && tempMp3File.exists()) {
-                    synchronized(cacheLock) {
+                    if (moveIntoTargetWithCacheLock) {
+                        synchronized(cacheLock) {
+                            try {
+                                Files.move(
+                                    tempMp3File.toPath(),
+                                    targetMp3File.toPath(),
+                                    StandardCopyOption.REPLACE_EXISTING
+                                )
+                            } catch (_: Exception) {
+                                tempMp3File.renameTo(targetMp3File)
+                            }
+                            targetMp3File.setLastModified(System.currentTimeMillis())
+                            enforceCacheLimitLocked(excludeFile = targetMp3File)
+                        }
+                    } else {
                         try {
                             Files.move(
                                 tempMp3File.toPath(),
-                                cachedFile.toPath(),
+                                targetMp3File.toPath(),
                                 StandardCopyOption.REPLACE_EXISTING
                             )
                         } catch (_: Exception) {
-                            tempMp3File.renameTo(cachedFile)
+                            tempMp3File.renameTo(targetMp3File)
                         }
-                        cachedFile.setLastModified(System.currentTimeMillis())
-                        enforceCacheLimitLocked(excludeFile = cachedFile)
+                        targetMp3File.setLastModified(System.currentTimeMillis())
                     }
-                    Result.success(cachedFile)
+                    Result.success(targetMp3File)
                 } else {
                     tempMp3File.delete()
                     Result.failure(encodeResult.exceptionOrNull() ?: RuntimeException("MP3 encoding failed"))
@@ -425,7 +682,10 @@ class TtsService(
             subtitle = book.name,
             textProvider = { TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText) },
             emptyMessage = "No text content available to read for this chapter.",
-            player = player
+            player = player,
+            onSynthesizedFile = { synthesizedFile, voice ->
+                audioLibrary.recordPassageAudio(book, passage, synthesizedFile, voice)?.file
+            }
         )
     }
 
@@ -455,7 +715,10 @@ class TtsService(
                 subtitle = book.name,
                 textProvider = { TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText) },
                 emptyMessage = "No text content available to read.",
-                player = player
+                player = player,
+                onSynthesizedFile = { synthesizedFile, voice ->
+                    audioLibrary.recordPassageAudio(book, passage, synthesizedFile, voice)?.file
+                }
             )
             return
         }
@@ -467,7 +730,10 @@ class TtsService(
             queuedMessage = { count -> "Queued \"$trackTitle\" ($count in queue)" },
             emptyMessage = "No text content available to read.",
             textProvider = { TtsTextCleaner.formatPassageForSpeech(passage.bookName, passage.chapterNumber, passage.fullText) },
-            player = player
+            player = player,
+            onSynthesizedFile = { synthesizedFile, voice ->
+                audioLibrary.recordPassageAudio(book, passage, synthesizedFile, voice)?.file
+            }
         )
     }
 
@@ -543,7 +809,9 @@ class TtsService(
         title: String,
         subtitle: String,
         content: String,
-        player: AudioBiblePlayer
+        player: AudioBiblePlayer,
+        book: Book? = null,
+        sectionIndex: Int = -1
     ) {
         val trackTitle = if (subtitle.isNotBlank()) "$title • $subtitle" else title
 
@@ -557,12 +825,19 @@ class TtsService(
             return
         }
 
+        val onRecord: (suspend (File, TtsVoice) -> File?)? = book?.let { mod ->
+            { synthesizedFile, voice ->
+                audioLibrary.recordSectionAudio(mod, title, sectionIndex, synthesizedFile, voice)?.file
+            }
+        }
+
         startReadingTrack(
             title = trackTitle,
             subtitle = subtitle,
             textProvider = { TtsTextCleaner.formatSectionForSpeech(title, subtitle, content) },
             emptyMessage = "No content available to read.",
-            player = player
+            player = player,
+            onSynthesizedFile = onRecord
         )
     }
 
@@ -574,7 +849,9 @@ class TtsService(
         title: String,
         subtitle: String,
         content: String,
-        player: AudioBiblePlayer
+        player: AudioBiblePlayer,
+        book: Book? = null,
+        sectionIndex: Int = -1
     ) {
         val trackTitle = if (subtitle.isNotBlank()) "$title • $subtitle" else title
 
@@ -588,13 +865,20 @@ class TtsService(
             return
         }
 
+        val onRecord: (suspend (File, TtsVoice) -> File?)? = book?.let { mod ->
+            { synthesizedFile, voice ->
+                audioLibrary.recordSectionAudio(mod, title, sectionIndex, synthesizedFile, voice)?.file
+            }
+        }
+
         if (!player.isPlaying && !player.isPaused && player.currentTrack == null) {
             startReadingTrack(
                 title = trackTitle,
                 subtitle = subtitle,
                 textProvider = { TtsTextCleaner.formatSectionForSpeech(title, subtitle, content) },
                 emptyMessage = "No content available to read for \"$title\".",
-                player = player
+                player = player,
+                onSynthesizedFile = onRecord
             )
             return
         }
@@ -606,7 +890,8 @@ class TtsService(
             queuedMessage = { count -> "Added \"$title\" to queue ($count total)" },
             emptyMessage = "No content available to read for \"$title\".",
             textProvider = { TtsTextCleaner.formatSectionForSpeech(title, subtitle, content) },
-            player = player
+            player = player,
+            onSynthesizedFile = onRecord
         )
     }
 
@@ -732,7 +1017,8 @@ class TtsService(
         queuedMessage: (Int) -> String,
         emptyMessage: String? = null,
         textProvider: () -> String,
-        player: AudioBiblePlayer
+        player: AudioBiblePlayer,
+        onSynthesizedFile: (suspend (File, TtsVoice) -> File?)? = null
     ) {
         lateinit var job: Job
         job = scope.launch {
@@ -743,9 +1029,15 @@ class TtsService(
                     emptyMessage?.let { statusMessage = it }
                     return@launch
                 }
-                val res = synthesizeAudio(speechText, trackTitle)
+                val usedVoice = getActiveVoice()
+                val res = synthesizeAudio(speechText, trackTitle, voiceOverride = usedVoice)
                 if (res.isSuccess) {
-                    val file = res.getOrThrow()
+                    val synthesizedFile = res.getOrThrow()
+                    val file = if (onSynthesizedFile != null) {
+                        withContext(Dispatchers.IO) { onSynthesizedFile(synthesizedFile, usedVoice) } ?: synthesizedFile
+                    } else {
+                        synthesizedFile
+                    }
                     val durationMs = computeDurationMs(file)
                     val track = AudioTrack(
                         file = file,
@@ -777,7 +1069,8 @@ class TtsService(
         textProvider: () -> String,
         emptyMessage: String?,
         player: AudioBiblePlayer,
-        voiceOverride: TtsVoice? = null
+        voiceOverride: TtsVoice? = null,
+        onSynthesizedFile: (suspend (File, TtsVoice) -> File?)? = null
     ) {
         UiDiagnostics.event("tts") {
             "startReadingTrack title=\"$title\" engine=${preferences.selectedEngine} " +
@@ -795,9 +1088,15 @@ class TtsService(
                     emptyMessage?.let { statusMessage = it }
                     return@launch
                 }
-                val res = synthesizeAudio(text, title, voiceOverride = voiceOverride)
+                val usedVoice = voiceOverride ?: getActiveVoice()
+                val res = synthesizeAudio(text, title, voiceOverride = usedVoice)
                 if (res.isSuccess) {
-                    val file = res.getOrThrow()
+                    val synthesizedFile = res.getOrThrow()
+                    val file = if (onSynthesizedFile != null) {
+                        withContext(Dispatchers.IO) { onSynthesizedFile(synthesizedFile, usedVoice) } ?: synthesizedFile
+                    } else {
+                        synthesizedFile
+                    }
                     val durationMs = computeDurationMs(file)
                     val track = AudioTrack(
                         file = file,
@@ -844,6 +1143,7 @@ class TtsService(
     fun release() {
         activeJob?.cancel()
         activeJob = null
+        audioLibrary.release()
         cancelAllQueueJobs()
         kokoroManager.release()
         if (ownsScope) {

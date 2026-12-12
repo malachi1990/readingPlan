@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import org.bible.reading.audio.model.AudioTrack
 import org.bible.reading.diagnostics.UiDiagnostics
 import kotlin.math.roundToInt
+import java.io.File
 
 /**
  * High-level observable audio player managing playlist playback, playback states,
@@ -137,6 +138,11 @@ class AudioBiblePlayer(
                 if (playlist.size == 1) {
                     stop()
                     playlist.clear()
+                    currentTrackIndex = 0
+                } else if (index == playlist.lastIndex) {
+                    stop()
+                    playlist.removeAt(index)
+                    currentTrackIndex = playlist.lastIndex.coerceAtLeast(0)
                 } else {
                     nextTrack()
                     playlist.removeAt(index)
@@ -149,6 +155,24 @@ class AudioBiblePlayer(
                 if (currentTrackIndex > index) {
                     currentTrackIndex--
                 }
+            }
+        }
+    }
+
+    /**
+     * Stops/removes any active or queued playlist tracks backed by [files].
+     */
+    fun removeTracksByFiles(files: Collection<File>) {
+        if (files.isEmpty()) return
+        val targetPaths = files.mapTo(HashSet(files.size * 2)) { it.absolutePath }
+        synchronized(lock) {
+            for (i in playlist.indices.reversed()) {
+                if (playlist[i].file.absolutePath in targetPaths) {
+                    removeTrack(i)
+                }
+            }
+            if (currentTrack?.file?.absolutePath in targetPaths) {
+                stop()
             }
         }
     }

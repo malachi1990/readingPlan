@@ -31,7 +31,8 @@ import java.time.LocalDate
 enum class MainAppTab(val title: String) {
     READING_PLAN("Bible Reading plan"),
     FURTHER_STUDY("Further Study"),
-    MANAGE_NOTES("Notes")
+    MANAGE_NOTES("Notes"),
+    TTS_MANAGEMENT("TTS Management")
 }
 
 enum class PlanStrategyChoice(val displayName: String, val description: String) {
@@ -40,7 +41,7 @@ enum class PlanStrategyChoice(val displayName: String, val description: String) 
     WEEKDAY_ONLY("Weekday Only", "Read on weekdays (Monday-Friday) and rest on weekends")
 }
 
-class PlanState(planStorageDir: File? = null) {
+class PlanState(planStorageDir: File? = null, ttsStorageDir: File? = null) {
     // JSword Manager instance
     val swordManager = SwordManager()
 
@@ -71,7 +72,7 @@ class PlanState(planStorageDir: File? = null) {
     var showAudioSettingsDialog by mutableStateOf(false)
 
     // Text-to-Speech Service & settings dialog
-    val ttsService: TtsService = TtsService(swordManager.appDir)
+    val ttsService: TtsService = TtsService(ttsStorageDir ?: swordManager.appDir)
     var showTtsSettingsDialog by mutableStateOf(false)
     var audioTtsSettingsInitialTab by mutableStateOf(0)
 

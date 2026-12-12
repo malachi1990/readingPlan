@@ -3,6 +3,7 @@ package org.bible.reading.tts.ui
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
+import javax.swing.JFileChooser
 
 /**
  * Native file dialog utility for TTS audio file saving and file selection.
@@ -85,6 +86,31 @@ object TtsFileUtils {
             }
         } catch (e: Exception) {
             println("Error opening file dialog: ${e.message}")
+        }
+    }
+
+    /**
+     * Opens a directory chooser dialog for selecting a download target folder.
+     */
+    fun openDirectoryChooser(
+        title: String,
+        initialDir: File? = null,
+        onDirectorySelected: (File) -> Unit
+    ) {
+        try {
+            val chooser = JFileChooser().apply {
+                dialogTitle = title
+                fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+                isAcceptAllFileFilterUsed = false
+                if (initialDir != null && initialDir.exists()) {
+                    currentDirectory = initialDir
+                }
+            }
+            if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION && chooser.selectedFile != null) {
+                onDirectorySelected(chooser.selectedFile)
+            }
+        } catch (e: Exception) {
+            println("Error opening directory dialog: ${e.message}")
         }
     }
 }

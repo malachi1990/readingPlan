@@ -140,7 +140,7 @@ class TtsSettingsDialogUiTest {
 
             try {
                 var t = 16_000_000L
-                for (tab in 0..2) {
+                for (tab in 0..3) {
                     initialTab = tab
                     isOpen = true
                     t += 16_000_000L
@@ -150,7 +150,7 @@ class TtsSettingsDialogUiTest {
                     t = clickNodeWithText(scene, "Done", t)
                     assertFalse(isOpen, "Clicking Done on tab $tab should dismiss TtsSettingsDialog")
                 }
-                assertEquals(3, dismissCount)
+                assertEquals(4, dismissCount)
             } finally {
                 audioService.player.stop()
                 scene.close()
@@ -200,7 +200,7 @@ class TtsSettingsDialogUiTest {
     fun testPiperAndKokoroVoiceSelectionInScrollableListKeepsTestButtonAccessible() {
         val tempDir = Files.createTempDirectory("tts_voice_picker_ui_test").toFile()
         try {
-            val ttsService = TtsService(tempDir)
+            val ttsService = TtsService(tempDir, autoDownloadKokoroOnSelect = false)
             val audioService = AudioBibleService(tempDir)
             val scene = ImageComposeScene(
                 width = 1200,
@@ -288,6 +288,100 @@ class TtsSettingsDialogUiTest {
                 }
                 assertEquals("Sample: Emma (UK)", ttsService.currentReadingTitle)
                 ttsService.stopReading(audioService.player)
+            } finally {
+                ttsService.release()
+                audioService.player.stop()
+                scene.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun testAdvancedTabAndZeroConfigKokoroUi() {
+        val tempDir = Files.createTempDirectory("tts_advanced_tab_ui_test").toFile()
+        try {
+            val ttsService = TtsService(tempDir, autoDownloadKokoroOnSelect = false)
+            val audioService = AudioBibleService(tempDir)
+            val scene = ImageComposeScene(
+                width = 1200,
+                height = 850,
+                density = Density(1f),
+                coroutineContext = Dispatchers.Unconfined
+            ) {
+                val prefs = AppearancePreferences(themeMode = AppThemeMode.CUSTOM)
+                BibleReadingPlanTheme(
+                    themeMode = prefs.themeMode,
+                    fontSelection = prefs.fontSelection,
+                    customColors = prefs.customColors
+                ) {
+                    TtsSettingsDialog(
+                        ttsService = ttsService,
+                        player = audioService.player,
+                        audioService = audioService,
+                        initialTab = 0,
+                        onDismiss = {}
+                    )
+                }
+            }
+
+            try {
+                var t = 16_000_000L
+                scene.render(t)
+
+                // Switch to Kokoro and verify zero-config wording + 1-click download actions
+                t = clickNodeWithText(scene, "Kokoro-82M TTS", t)
+                var nodes = extractAllNodes(scene)
+                assertTrue(
+                    nodes.any {
+                        it.config.getOrElseNullable(SemanticsProperties.Text) { null }
+                            ?.any { s -> s.text == "Kokoro: Auto-downloadable" } == true
+                    },
+                    "Kokoro header status should indicate auto-downloadable"
+                )
+                assertTrue(
+                    nodes.any {
+                        it.config.getOrElseNullable(SemanticsProperties.Text) { null }
+                            ?.any { s -> s.text == "📥 Download" } == true
+                    },
+                    "Kokoro should expose 1-click download button"
+                )
+
+                // Switch to Advanced tab and confirm download directory & source sections render
+                t = clickNodeWithText(scene, "Advanced", t)
+                nodes = extractAllNodes(scene)
+                val texts = nodes.flatMap { n ->
+                    n.config.getOrElseNullable(SemanticsProperties.Text) { null }?.map { it.text }.orEmpty()
+                }
+                assertTrue(texts.any { it == "Download Target Directory" }, "Missing Download Target Directory card")
+                assertTrue(texts.any { it == "Piper Download Sources" }, "Missing Piper Download Sources card")
+                assertTrue(texts.any { it == "Kokoro Download Sources" }, "Missing Kokoro Download Sources card")
+
+                // Verify Reset All Defaults clears custom advanced settings
+                ttsService.setCustomDownloadDir(tempDir.resolve("custom").absolutePath)
+                ttsService.setKokoroModelUrl("https://mirror.example.com/kokoro.onnx")
+                t += 16_000_000L
+                scene.render(t)
+                t = clickNodeWithText(scene, "Reset All Defaults", t)
+                assertEquals("", ttsService.preferences.customDownloadDir)
+                assertEquals("", ttsService.preferences.kokoroModelUrl)
+
+                // Scroll down to verify the Local File Overrides card below the fold
+                val scrollCenter = Offset(600f, 450f)
+                repeat(10) {
+                    scene.sendPointerEvent(PointerEventType.Scroll, scrollCenter, scrollDelta = Offset(0f, 6f))
+                    t += 16_000_000L
+                    scene.render(t)
+                }
+                val scrolledTexts = extractAllNodes(scene).flatMap { n ->
+                    n.config.getOrElseNullable(SemanticsProperties.Text) { null }?.map { it.text }.orEmpty()
+                }
+                assertTrue(
+                    scrolledTexts.any { it == "Kokoro Local File Overrides (Optional)" },
+                    "Missing Local Overrides card after scrolling"
+                )
             } finally {
                 ttsService.release()
                 audioService.player.stop()

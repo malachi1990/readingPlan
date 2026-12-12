@@ -20,12 +20,18 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 
-class PiperManager(private val appDir: File) {
+class PiperManager(
+    private val appDir: File,
+    private val ttsDirProvider: () -> File = { File(appDir, "tts") }
+) {
 
-    val ttsDir: File = File(appDir, "tts").apply { mkdirs() }
-    val piperDir: File = File(ttsDir, "piper").apply { mkdirs() }
-    val voicesDir: File = File(ttsDir, "voices").apply { mkdirs() }
-    val cacheDir: File = File(ttsDir, "cache").apply { mkdirs() }
+    val ttsDir: File
+        get() = ttsDirProvider().apply { mkdirs() }
+    val piperDir: File
+        get() = File(ttsDir, "piper").apply { mkdirs() }
+    val voicesDir: File
+        get() = File(ttsDir, "voices").apply { mkdirs() }
+    val cacheDir: File = File(File(appDir, "tts"), "cache").apply { mkdirs() }
 
     private val osName = System.getProperty("os.name").lowercase()
     private val osArch = System.getProperty("os.arch").lowercase()
@@ -44,23 +50,30 @@ class PiperManager(private val appDir: File) {
     private val binaryDownloadMutex = Mutex()
     private val voiceDownloadMutexes = ConcurrentHashMap<String, Mutex>()
 
+    fun invalidateCache() {
+        cachedPathResult = null
+        cachedPathCheckedAtMs = 0L
+    }
+
     /**
      * Resolves the executable binary for Piper:
-     * 1. Check local app dir (~/.bibleReadingPlan/tts/piper/piper)
+     * 1. Check configured tts download dir (e.g. ~/.bibleReadingPlan/tts/piper/piper)
      * 2. Check system PATH ('piper') with a short-lived cache to avoid repeated PATH scans.
      */
     fun findExecutable(): File? {
         val binaryName = if (isWindows) "piper.exe" else "piper"
 
-        // 1. App-local directory
-        val localBinary = File(piperDir, binaryName)
-        if (localBinary.exists() && localBinary.canExecute()) {
-            return localBinary
-        }
-        // Sometimes extracted into a subfolder "piper/piper"
-        val nestedBinary = File(File(piperDir, "piper"), binaryName)
-        if (nestedBinary.exists() && nestedBinary.canExecute()) {
-            return nestedBinary
+        // 1. Configured TTS directory (plus default appDir/tts/piper fallback)
+        val candidateDirs = listOf(piperDir, File(File(appDir, "tts"), "piper")).distinctBy { it.absolutePath }
+        for (dir in candidateDirs) {
+            val localBinary = File(dir, binaryName)
+            if (localBinary.exists() && localBinary.canExecute()) {
+                return localBinary
+            }
+            val nestedBinary = File(File(dir, "piper"), binaryName)
+            if (nestedBinary.exists() && nestedBinary.canExecute()) {
+                return nestedBinary
+            }
         }
 
         // 2. Check PATH (cached for 15s to keep repeated UI readiness checks cheap)
@@ -103,15 +116,19 @@ class PiperManager(private val appDir: File) {
     }
 
     /**
-     * Downloads and extracts Piper standalone binary into ~/.bibleReadingPlan/tts/piper
+     * Downloads and extracts Piper standalone binary into the configured TTS piper directory.
      */
-    suspend fun downloadBinary(onProgress: (Float) -> Unit = {}): Result<File> = withContext(Dispatchers.IO) {
+    suspend fun downloadBinary(
+        customUrl: String? = null,
+        onProgress: (Float) -> Unit = {}
+    ): Result<File> = withContext(Dispatchers.IO) {
         binaryDownloadMutex.withLock {
             findExecutable()?.let { return@withLock Result.success(it) }
-            val downloadUrl = getBinaryDownloadUrl()
+            val downloadUrl = customUrl?.trim()?.takeIf { it.isNotBlank() }
+                ?: getBinaryDownloadUrl()
                 ?: return@withLock Result.failure(IllegalStateException("Unsupported OS/architecture: $osName $osArch"))
 
-            val isZip = downloadUrl.endsWith(".zip")
+            val isZip = downloadUrl.lowercase().substringBefore('?').endsWith(".zip")
             val tempArchive = File(ttsDir, "piper_download_temp" + (if (isZip) ".zip" else ".tar.gz"))
 
             try {
@@ -166,17 +183,38 @@ class PiperManager(private val appDir: File) {
         return isVoiceConfigCompatible(config)
     }
 
+    fun resolveVoiceDownloadUrls(voice: TtsVoice, customVoicesBaseUrl: String? = null): Pair<String, String> {
+        val base = customVoicesBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+        val defaultBase = TtsVoiceCatalog.DEFAULT_PIPER_V1_BASE_URL
+        val modelUrl = if (base != null && voice.downloadUrl.startsWith(defaultBase)) {
+            base + voice.downloadUrl.removePrefix(defaultBase)
+        } else {
+            voice.downloadUrl
+        }
+        val configUrl = if (base != null && voice.configDownloadUrl.startsWith(defaultBase)) {
+            base + voice.configDownloadUrl.removePrefix(defaultBase)
+        } else {
+            voice.configDownloadUrl
+        }
+        return modelUrl to configUrl
+    }
+
     /**
-     * Downloads voice model .onnx and .onnx.json into ~/.bibleReadingPlan/tts/voices
+     * Downloads voice model .onnx and .onnx.json into the configured TTS voices directory.
      */
-    suspend fun downloadVoice(voice: TtsVoice, onProgress: (Float) -> Unit = {}): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun downloadVoice(
+        voice: TtsVoice,
+        customVoicesBaseUrl: String? = null,
+        onProgress: (Float) -> Unit = {}
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         val voiceMutex = voiceDownloadMutexes.computeIfAbsent(voice.id) { Mutex() }
         voiceMutex.withLock {
             if (isVoiceDownloaded(voice)) {
                 onProgress(1.0f)
                 return@withLock Result.success(Unit)
             }
-            if (voice.downloadUrl.isBlank()) {
+            val (modelDownloadUrl, configDownloadUrl) = resolveVoiceDownloadUrls(voice, customVoicesBaseUrl)
+            if (modelDownloadUrl.isBlank()) {
                 return@withLock Result.failure(IllegalArgumentException("Voice has no download URL"))
             }
 
@@ -187,13 +225,13 @@ class PiperManager(private val appDir: File) {
 
             try {
                 // Download model (accounts for 95% of progress)
-                downloadWithProgress(voice.downloadUrl, tempModel) { frac ->
+                downloadWithProgress(modelDownloadUrl, tempModel) { frac ->
                     onProgress(frac * 0.95f)
                 }
 
                 // Download config (remaining 5%)
-                if (voice.configDownloadUrl.isNotBlank()) {
-                    downloadWithProgress(voice.configDownloadUrl, tempConfig) { frac ->
+                if (configDownloadUrl.isNotBlank()) {
+                    downloadWithProgress(configDownloadUrl, tempConfig) { frac ->
                         onProgress(0.95f + (frac * 0.05f))
                     }
                 }

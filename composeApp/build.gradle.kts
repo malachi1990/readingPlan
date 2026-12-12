@@ -44,6 +44,12 @@ kotlin {
             implementation(libs.pdfbox)
             implementation(libs.jlayer)
             implementation(libs.jump3r)
+            compileOnly(libs.onnxruntime)
+        }
+        val desktopTest by getting {
+            dependencies {
+                implementation(libs.onnxruntime)
+            }
         }
     }
 }
@@ -305,4 +311,22 @@ tasks.register("buildFlatpak") {
     group = "compose desktop"
     description = "Alias for packageFlatpak: builds a single-file Flatpak bundle (.flatpak)"
     dependsOn(packageFlatpak)
+}
+
+
+tasks.withType<Test>().configureEach {
+    if (System.getProperty("os.name").lowercase().contains("linux")) {
+        val candidates = listOf(
+            "/lib/x86_64-linux-gnu/libstdc++.so.6",
+            "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+            "/usr/lib64/libstdc++.so.6",
+            "/usr/lib/aarch64-linux-gnu/libstdc++.so.6"
+        )
+        val stdcpp = candidates.firstOrNull { File(it).exists() }
+        if (stdcpp != null) {
+            val existing = System.getenv("LD_PRELOAD").orEmpty()
+            val updated = if (existing.isBlank()) stdcpp else "$stdcpp:$existing"
+            environment("LD_PRELOAD", updated)
+        }
+    }
 }

@@ -33,10 +33,16 @@ class TtsPreferencesManager(appDir: File) {
         val rate = props.getProperty("speechRate", "1.0").toFloatOrNull() ?: 1.0f
         val silence = props.getProperty("sentenceSilence", "0.2").toFloatOrNull() ?: 0.2f
         val autoDl = props.getProperty("autoDownloadVoice", "true").toBooleanStrictOrNull() ?: true
-        val kokoroPython = props.getProperty("kokoroPythonPath", "")
         val kokoroBinary = props.getProperty("kokoroBinaryPath", "")
         val kokoroVoices = props.getProperty("kokoroVoicesPath", "")
         val kokoroUseCuda = props.getProperty("kokoroUseCuda", "false").toBooleanStrictOrNull() ?: false
+        val customDownloadDir = props.getProperty("customDownloadDir", "")
+        val piperBinaryDownloadUrl = props.getProperty("piperBinaryDownloadUrl", "")
+        val piperVoicesBaseUrl = props.getProperty("piperVoicesBaseUrl", "")
+        val kokoroModelUrl = props.getProperty("kokoroModelUrl", "")
+        val kokoroVoicesUrl = props.getProperty("kokoroVoicesUrl", "")
+        val kokoroCpuRuntimeUrl = props.getProperty("kokoroCpuRuntimeUrl", "")
+        val kokoroCudaRuntimeUrl = props.getProperty("kokoroCudaRuntimeUrl", "")
 
         return TtsPreferences(
             selectedEngine = engine,
@@ -44,10 +50,16 @@ class TtsPreferencesManager(appDir: File) {
             speechRate = rate,
             sentenceSilence = silence,
             autoDownloadVoice = autoDl,
-            kokoroPythonPath = kokoroPython,
             kokoroBinaryPath = kokoroBinary,
             kokoroVoicesPath = kokoroVoices,
-            kokoroUseCuda = kokoroUseCuda
+            kokoroUseCuda = kokoroUseCuda,
+            customDownloadDir = customDownloadDir,
+            piperBinaryDownloadUrl = piperBinaryDownloadUrl,
+            piperVoicesBaseUrl = piperVoicesBaseUrl,
+            kokoroModelUrl = kokoroModelUrl,
+            kokoroVoicesUrl = kokoroVoicesUrl,
+            kokoroCpuRuntimeUrl = kokoroCpuRuntimeUrl,
+            kokoroCudaRuntimeUrl = kokoroCudaRuntimeUrl
         )
     }
 
@@ -58,10 +70,16 @@ class TtsPreferencesManager(appDir: File) {
         props.setProperty("speechRate", prefs.speechRate.toString())
         props.setProperty("sentenceSilence", prefs.sentenceSilence.toString())
         props.setProperty("autoDownloadVoice", prefs.autoDownloadVoice.toString())
-        props.setProperty("kokoroPythonPath", prefs.kokoroPythonPath)
         props.setProperty("kokoroBinaryPath", prefs.kokoroBinaryPath)
         props.setProperty("kokoroVoicesPath", prefs.kokoroVoicesPath)
         props.setProperty("kokoroUseCuda", prefs.kokoroUseCuda.toString())
+        props.setProperty("customDownloadDir", prefs.customDownloadDir)
+        props.setProperty("piperBinaryDownloadUrl", prefs.piperBinaryDownloadUrl)
+        props.setProperty("piperVoicesBaseUrl", prefs.piperVoicesBaseUrl)
+        props.setProperty("kokoroModelUrl", prefs.kokoroModelUrl)
+        props.setProperty("kokoroVoicesUrl", prefs.kokoroVoicesUrl)
+        props.setProperty("kokoroCpuRuntimeUrl", prefs.kokoroCpuRuntimeUrl)
+        props.setProperty("kokoroCudaRuntimeUrl", prefs.kokoroCudaRuntimeUrl)
 
         try {
             FileOutputStream(prefsFile).use { props.store(it, "Bible Reading Plan TTS Settings") }

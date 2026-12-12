@@ -1198,7 +1198,9 @@ fun FurtherStudyView(
                                                                                         title = entry.value.name,
                                                                                         subtitle = mod.name,
                                                                                         content = secContent,
-                                                                                        player = audioPlayer
+                                                                                        player = audioPlayer,
+                                                                                        book = mod,
+                                                                                        sectionIndex = entry.index
                                                                                     )
                                                                                 }
                                                                             }
@@ -1253,7 +1255,7 @@ fun FurtherStudyView(
                                                 val start = selectedKeyIndex.coerceIn(0, genBookKeys.size)
                                                 val end = (start + 5).coerceAtMost(genBookKeys.size)
                                                 val nextKeys = genBookKeys.subList(start, end)
-                                                nextKeys.forEach { k ->
+                                                nextKeys.forEachIndexed { offset, k ->
                                                     val secContent = withContext(Dispatchers.IO) {
                                                         manager.readKeyContent(mod, k, stripDuplicateTitle = true)
                                                     }
@@ -1261,7 +1263,9 @@ fun FurtherStudyView(
                                                         title = k.name,
                                                         subtitle = mod.name,
                                                         content = secContent,
-                                                        player = audioPlayer
+                                                        player = audioPlayer,
+                                                        book = mod,
+                                                        sectionIndex = start + offset
                                                     )
                                                 }
                                             }
@@ -1475,6 +1479,19 @@ fun FurtherStudyView(
                         val primaryPassage = primaryPassageState
                         val secondaryPassage = secondaryPassageState
 
+                        LaunchedEffect(selectedModule, primaryPassage) {
+                            val mod = selectedModule
+                            if (mod != null && primaryPassage != null && primaryPassage.error == null) {
+                                ttsService.syncCachedPassageIfPresent(mod, primaryPassage)
+                            }
+                        }
+                        LaunchedEffect(isParallelMode, secondaryModule, secondaryPassage) {
+                            val mod = secondaryModule
+                            if (isParallelMode && mod != null && secondaryPassage != null && secondaryPassage.error == null) {
+                                ttsService.syncCachedPassageIfPresent(mod, secondaryPassage)
+                            }
+                        }
+
                         if (primaryPassage == null || (isParallelMode && secondaryModule != null && currentModuleBook != null && secondaryPassage == null)) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator()
@@ -1637,6 +1654,19 @@ fun FurtherStudyView(
                         val keyContent = loadedPair.first
                         val paragraphs = loadedPair.second
 
+                        LaunchedEffect(selectedModule, activeKey, selectedKeyIndex, keyContent) {
+                            val mod = selectedModule
+                            if (mod != null && activeKey != null && keyContent.isNotBlank()) {
+                                ttsService.syncCachedSectionIfPresent(
+                                    book = mod,
+                                    sectionTitle = activeKey.name,
+                                    subtitle = mod.name,
+                                    content = keyContent,
+                                    sectionIndex = selectedKeyIndex
+                                )
+                            }
+                        }
+
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1689,7 +1719,9 @@ fun FurtherStudyView(
                                                     title = activeKey?.name ?: "Section",
                                                     subtitle = selectedModule?.name ?: "",
                                                     content = keyContent,
-                                                    player = audioPlayer
+                                                    player = audioPlayer,
+                                                    book = selectedModule,
+                                                    sectionIndex = selectedKeyIndex
                                                 )
                                             },
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -1717,7 +1749,9 @@ fun FurtherStudyView(
                                                     title = activeKey?.name ?: "Section",
                                                     subtitle = selectedModule?.name ?: "",
                                                     content = keyContent,
-                                                    player = audioPlayer
+                                                    player = audioPlayer,
+                                                    book = selectedModule,
+                                                    sectionIndex = selectedKeyIndex
                                                 )
                                             },
                                             enabled = !isSectionQueued,

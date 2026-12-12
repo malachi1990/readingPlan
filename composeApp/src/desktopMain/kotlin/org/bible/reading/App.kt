@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.bible.reading.dto.Bible
@@ -36,6 +37,7 @@ import org.bible.reading.notes.ui.ManageNotesView
 import org.bible.reading.audio.ui.AudioPlayerBar
 import org.bible.reading.diagnostics.UiDiagnostics
 import org.bible.reading.diagnostics.uiDiagnostics
+import org.bible.reading.tts.ui.TtsManagementView
 import org.bible.reading.tts.ui.TtsSettingsDialog
 import org.bible.reading.ui.ImportQueueStatusChip
 import org.bible.reading.ui.MainAppTab
@@ -78,10 +80,10 @@ fun App(state: PlanState = remember { PlanState() }) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        // Main Tabs: "Bible Reading plan", "Further Study", and "Manage Notes"
+                        // Main Tabs: "Bible Reading plan", "Further Study", "Notes", and "TTS Management"
                         TabRow(
                             selectedTabIndex = MainAppTab.entries.indexOf(state.currentTab),
-                            modifier = Modifier.width(560.dp),
+                            modifier = Modifier.weight(1f, fill = false).widthIn(max = 720.dp),
                             divider = {}
                         ) {
                             MainAppTab.entries.forEach { tab ->
@@ -95,13 +97,16 @@ fun App(state: PlanState = remember { PlanState() }) {
                                         Text(
                                             text = tab.title,
                                             fontWeight = if (state.currentTab == tab) FontWeight.Bold else FontWeight.Medium,
-                                            fontSize = 15.sp,
-                                            maxLines = 1
+                                            fontSize = 14.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 )
                             }
                         }
+
+                        Spacer(modifier = Modifier.width(12.dp))
 
                         // Right side controls: Active Bible indicator & Add Books button
                         Row(
@@ -190,6 +195,15 @@ fun App(state: PlanState = remember { PlanState() }) {
                                 onGoToFurtherStudy = {
                                     state.currentTab = MainAppTab.FURTHER_STUDY
                                 }
+                            )
+                        }
+                        MainAppTab.TTS_MANAGEMENT -> {
+                            TtsManagementView(
+                                swordManager = state.swordManager,
+                                ttsService = state.ttsService,
+                                audioPlayer = state.audioService.player,
+                                onOpenManageBooks = { state.openAddBooksDialog(0) },
+                                onOpenTtsSettings = { state.openAudioTtsSettingsDialog(0) }
                             )
                         }
                     }

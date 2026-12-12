@@ -33,6 +33,7 @@ import org.bible.reading.audio.player.AudioBiblePlayer
 import org.bible.reading.audio.service.AudioBibleService
 import org.bible.reading.audio.ui.AudioBibleSettingsContent
 import org.bible.reading.audio.ui.AudioBibleSettingsDraft
+import org.bible.reading.tts.KokoroManager
 import org.bible.reading.tts.TtsEngineType
 import org.bible.reading.tts.TtsService
 import org.bible.reading.tts.TtsVoice
@@ -42,6 +43,7 @@ import org.bible.reading.ui.theme.AppearancePreferences
 import org.bible.reading.ui.theme.AppearanceSettingsContent
 import org.bible.reading.ui.theme.CustomThemeColors
 import org.bible.reading.ui.theme.FontCatalog
+import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
@@ -66,11 +68,12 @@ fun TtsSettingsDialog(
         audioService != null -> 2
         else -> 1
     }
-    val maxTab = when {
-        hasAppearanceTab -> appearanceTabIndex
-        audioService != null -> 1
-        else -> 0
+    val advancedTabIndex = when {
+        hasAppearanceTab -> appearanceTabIndex + 1
+        audioService != null -> 2
+        else -> 1
     }
+    val maxTab = advancedTabIndex
     var activeTab by remember { mutableStateOf(initialTab.coerceIn(0, maxTab)) }
     LaunchedEffect(initialTab, maxTab) {
         activeTab = initialTab.coerceIn(0, maxTab)
@@ -127,7 +130,7 @@ fun TtsSettingsDialog(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Configure appearance, fonts, AI narration voices, and audio Bible files",
+                                text = "Configure appearance, fonts, AI narration voices, download sources, and audio Bible files",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -142,6 +145,7 @@ fun TtsSettingsDialog(
                 Spacer(Modifier.height(14.dp))
 
                 // Tabs: Text to Speech / Audio Bible / Appearance
+                // Tabs: Text to Speech / Audio Bible / Appearance / Advanced
                 TabRow(
                     selectedTabIndex = activeTab,
                     modifier = Modifier.fillMaxWidth()
@@ -165,6 +169,11 @@ fun TtsSettingsDialog(
                             text = { Text("Appearance", fontWeight = FontWeight.SemiBold, maxLines = 1) }
                         )
                     }
+                    Tab(
+                        selected = activeTab == advancedTabIndex,
+                        onClick = { activeTab = advancedTabIndex },
+                        text = { Text("Advanced", fontWeight = FontWeight.SemiBold, maxLines = 1) }
+                    )
                 }
 
                 Spacer(Modifier.height(14.dp))
@@ -183,31 +192,29 @@ fun TtsSettingsDialog(
                                 }
                             }
                         )
-                        1 -> if (audioService != null) {
-                            val currentDraft = audioDraft ?: AudioBibleSettingsDraft.fromService(audioService)
-                            AudioBibleSettingsContent(
-                                audioService = audioService,
-                                draft = currentDraft,
-                                onDraftChange = { audioDraft = it }
-                            )
-                        } else if (hasAppearanceTab) {
-                            AppearanceSettingsContent(
-                                preferences = appearancePreferences,
-                                onThemeModeChange = onThemeModeChange,
-                                onFontSelectionChange = onFontSelectionChange,
-                                onCustomThemeColorsChange = onCustomThemeColorsChange ?: { _, _ -> },
-                                onResetToDefaults = { onResetAppearance?.invoke() }
-                            )
+                        audioTabIndex -> {
+                            val svc = audioService
+                            if (svc != null) {
+                                val currentDraft = audioDraft ?: AudioBibleSettingsDraft.fromService(svc)
+                                AudioBibleSettingsContent(
+                                    audioService = svc,
+                                    draft = currentDraft,
+                                    onDraftChange = { audioDraft = it }
+                                )
+                            }
                         }
-                        else -> if (hasAppearanceTab) {
-                            AppearanceSettingsContent(
-                                preferences = appearancePreferences,
-                                onThemeModeChange = onThemeModeChange,
-                                onFontSelectionChange = onFontSelectionChange,
-                                onCustomThemeColorsChange = onCustomThemeColorsChange ?: { _, _ -> },
-                                onResetToDefaults = { onResetAppearance?.invoke() }
-                            )
+                        appearanceTabIndex -> {
+                            if (hasAppearanceTab) {
+                                AppearanceSettingsContent(
+                                    preferences = appearancePreferences,
+                                    onThemeModeChange = onThemeModeChange,
+                                    onFontSelectionChange = onFontSelectionChange,
+                                    onCustomThemeColorsChange = onCustomThemeColorsChange ?: { _, _ -> },
+                                    onResetToDefaults = { onResetAppearance?.invoke() }
+                                )
+                            }
                         }
+                        advancedTabIndex -> AdvancedSettingsContent(ttsService = ttsService)
                     }
                 }
 
@@ -231,12 +238,30 @@ fun TtsSettingsDialog(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
-                            Text(
-                                text = msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.weight(1f)
-                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (ttsService.isDownloading) {
+                                        "$msg (${(ttsService.downloadProgress * 100).toInt()}%)"
+                                    } else msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                if (ttsService.isDownloading) {
+                                    LinearProgressIndicator(
+                                        progress = { ttsService.downloadProgress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                            if (ttsService.isDownloading) {
+                                TextButton(
+                                    onClick = { ttsService.cancelDownload() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("Cancel", fontSize = 11.sp, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                }
+                            }
                         }
                     }
                 }
@@ -331,9 +356,10 @@ private fun TextToSpeechTabContent(
 
     LaunchedEffect(
         currentEngine,
-        prefs.kokoroPythonPath,
         prefs.kokoroBinaryPath,
         prefs.kokoroVoicesPath,
+        prefs.kokoroUseCuda,
+        prefs.customDownloadDir,
         ttsService.isDownloading,
         readinessRevision
     ) {
@@ -350,9 +376,9 @@ private fun TextToSpeechTabContent(
                 }
                 TtsEngineType.KOKORO -> {
                     val avail = ttsService.kokoroManager.isAvailable(
-                        prefs.kokoroPythonPath,
-                        prefs.kokoroBinaryPath,
-                        prefs.kokoroVoicesPath
+                        configuredModel = prefs.kokoroBinaryPath,
+                        configuredVoices = prefs.kokoroVoicesPath,
+                        useCuda = prefs.kokoroUseCuda
                     )
                     val binIds = ttsService.kokoroManager.listVoiceIdsFromBin(prefs.kokoroVoicesPath)
                     discoveredKokoroBinIds = binIds
@@ -417,7 +443,7 @@ private fun TextToSpeechTabContent(
                                 Text(
                                     text = when (engine) {
                                         TtsEngineType.PIPER -> "Neural • Offline • Zero config"
-                                        TtsEngineType.KOKORO -> "82M Param • Highly natural"
+                                        TtsEngineType.KOKORO -> "82M Param • Offline • Zero config"
                                         TtsEngineType.SYSTEM -> "Built-in OS speech"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
@@ -458,16 +484,17 @@ private fun TextToSpeechTabContent(
                     } else if (currentEngine == TtsEngineType.KOKORO) {
                         val available = kokoroAvailable
                         Text(
-                            text = when (available) {
-                                null -> "Kokoro: Checking..."
-                                true -> "Kokoro: Ready ✓"
-                                false -> "Kokoro: Path configuration needed"
+                            text = when {
+                                ttsService.isDownloading -> "Kokoro: Downloading (${(ttsService.downloadProgress * 100).toInt()}%)..."
+                                available == null -> "Kokoro: Checking..."
+                                available -> "Kokoro: Ready ✓"
+                                else -> "Kokoro: Auto-downloadable"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = when (available) {
-                                true -> MaterialTheme.colorScheme.primary
-                                false -> MaterialTheme.colorScheme.error
-                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            color = when {
+                                ttsService.isDownloading -> MaterialTheme.colorScheme.primary
+                                available == true -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
                     }
@@ -737,7 +764,12 @@ private fun TextToSpeechTabContent(
 }
 
 private data class KokoroResolvedPathsUi(
-    val pythonPath: String,
+    val useCuda: Boolean,
+    val runtimeInstalled: Boolean,
+    val cudaSupportedPlatform: Boolean,
+    val nvidiaGpuPresent: Boolean,
+    val phonemizerStatus: String,
+    val phonemizerReady: Boolean,
     val modelName: String,
     val modelExists: Boolean,
     val voicesName: String,
@@ -749,55 +781,27 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
     val prefs = ttsService.preferences
     val kokoroMgr = ttsService.kokoroManager
 
-    // Local draft fields so typing doesn't synchronously write prefs to disk or spawn subprocess probes per keystroke.
-    var pythonPathDraft by remember(prefs.kokoroPythonPath) { mutableStateOf(prefs.kokoroPythonPath) }
-    var binaryPathDraft by remember(prefs.kokoroBinaryPath) { mutableStateOf(prefs.kokoroBinaryPath) }
-    var voicesPathDraft by remember(prefs.kokoroVoicesPath) { mutableStateOf(prefs.kokoroVoicesPath) }
-
-    LaunchedEffect(pythonPathDraft) {
-        if (pythonPathDraft.trim() != prefs.kokoroPythonPath) {
-            delay(350L.milliseconds)
-            ttsService.setKokoroPythonPath(pythonPathDraft)
-        }
-    }
-    LaunchedEffect(binaryPathDraft) {
-        if (binaryPathDraft.trim() != prefs.kokoroBinaryPath) {
-            delay(350L.milliseconds)
-            ttsService.setKokoroBinaryPath(binaryPathDraft)
-        }
-    }
-    LaunchedEffect(voicesPathDraft) {
-        if (voicesPathDraft.trim() != prefs.kokoroVoicesPath) {
-            delay(350L.milliseconds)
-            ttsService.setKokoroVoicesPath(voicesPathDraft)
-        }
-    }
-    DisposableEffect(ttsService) {
-        onDispose {
-            if (pythonPathDraft.trim() != ttsService.preferences.kokoroPythonPath) {
-                ttsService.setKokoroPythonPath(pythonPathDraft)
-            }
-            if (binaryPathDraft.trim() != ttsService.preferences.kokoroBinaryPath) {
-                ttsService.setKokoroBinaryPath(binaryPathDraft)
-            }
-            if (voicesPathDraft.trim() != ttsService.preferences.kokoroVoicesPath) {
-                ttsService.setKokoroVoicesPath(voicesPathDraft)
-            }
-        }
-    }
-
+    val stateKey = listOf(
+        prefs.kokoroBinaryPath,
+        prefs.kokoroVoicesPath,
+        prefs.kokoroUseCuda,
+        prefs.customDownloadDir,
+        ttsService.isDownloading
+    )
     val resolvedPaths by produceState<KokoroResolvedPathsUi?>(
         initialValue = null,
-        key1 = prefs.kokoroPythonPath,
-        key2 = prefs.kokoroBinaryPath,
-        key3 = prefs.kokoroVoicesPath
+        key1 = stateKey
     ) {
         value = withContext(Dispatchers.IO) {
-            val py = kokoroMgr.resolvePythonPath(prefs.kokoroPythonPath)
             val model = kokoroMgr.resolveModelFile(prefs.kokoroBinaryPath)
             val voices = kokoroMgr.resolveVoicesFile(prefs.kokoroVoicesPath)
             KokoroResolvedPathsUi(
-                pythonPath = py,
+                useCuda = prefs.kokoroUseCuda,
+                runtimeInstalled = kokoroMgr.isRuntimeInstalled(prefs.kokoroUseCuda),
+                cudaSupportedPlatform = kokoroMgr.isCudaSupportedPlatform(),
+                nvidiaGpuPresent = kokoroMgr.isNvidiaGpuPresent(),
+                phonemizerStatus = kokoroMgr.describePhonemizer(),
+                phonemizerReady = kokoroMgr.isPhonemizerReady(),
                 modelName = model.name,
                 modelExists = model.exists(),
                 voicesName = voices.name,
@@ -805,6 +809,13 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
             )
         }
     }
+
+    val allFilesReady = resolvedPaths != null &&
+        resolvedPaths?.runtimeInstalled == true &&
+        resolvedPaths?.modelExists == true &&
+        resolvedPaths?.voicesExist == true &&
+        resolvedPaths?.phonemizerReady == true
+    val missingAnyFile = resolvedPaths != null && !allFilesReady
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -821,28 +832,37 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Kokoro Settings & CUDA Acceleration",
+                    text = "Kokoro Runtime & GPU Acceleration",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
 
-                TextButton(
-                    onClick = {
-                        pythonPathDraft = ""
-                        binaryPathDraft = ""
-                        voicesPathDraft = ""
-                        ttsService.setKokoroPythonPath("")
-                        ttsService.setKokoroBinaryPath("")
-                        ttsService.setKokoroVoicesPath("")
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    modifier = Modifier.height(28.dp)
-                ) {
-                    Text("Reset Paths", fontSize = 11.sp)
+                if (missingAnyFile) {
+                    Button(
+                        enabled = !ttsService.isDownloading,
+                        onClick = {
+                            ttsService.downloadVoiceAsync(ttsService.getActiveVoice())
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text(
+                            text = if (ttsService.isDownloading) "Downloading..." else "Download All Files",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else if (allFilesReady) {
+                    Text(
+                        text = "All Files Ready ✓",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
 
-            // CUDA Acceleration Toggle (Requirement 2)
+            // CUDA Acceleration Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -855,164 +875,71 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Enable NVIDIA CUDA execution provider for faster speech synthesis. Toggle off for the CPU non-CUDA version.",
+                        text = "Download & run the NVIDIA CUDA runtime instead of the CPU runtime (requires NVIDIA GPU + CUDA 12 & cuDNN 9).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (prefs.kokoroUseCuda && resolvedPaths?.cudaSupportedPlatform == false) {
+                        Text(
+                            text = "Note: CUDA GPU runtime is only supported on Linux and Windows x64.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else if (prefs.kokoroUseCuda && resolvedPaths?.nvidiaGpuPresent == false) {
+                        Text(
+                            text = "No NVIDIA GPU tool (nvidia-smi) detected; CUDA may fail or fall back to CPU.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
                 Spacer(Modifier.width(12.dp))
                 Switch(
                     checked = prefs.kokoroUseCuda,
-                    onCheckedChange = { ttsService.setKokoroUseCuda(it) }
+                    onCheckedChange = { ttsService.setKokoroUseCuda(it, autoDownloadIfKokoroSelected = true) }
                 )
             }
 
             HorizontalDivider()
 
-            // Python Path (Requirement 1)
+            // Zero-config component status overview
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Python Installation / Executable",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Using: ${resolvedPaths?.pythonPath ?: "Resolving..."}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = pythonPathDraft,
-                        onValueChange = { pythonPathDraft = it },
-                        placeholder = { Text("Auto-detect (e.g. ~/.local/share/pipx/venvs/kokoro-onnx/bin/python3)") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            TtsFileUtils.openFileChooser("Select Python Executable") { file ->
-                                pythonPathDraft = file.absolutePath
-                                ttsService.setKokoroPythonPath(file.absolutePath)
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        Text("Browse...", fontSize = 12.sp)
-                    }
-                }
-            }
-
-            // Kokoro Model / Binary Path (Requirement 1)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Kokoro Binary / Model File (.onnx)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    val modelExists = resolvedPaths?.modelExists == true
-                    val modelLabel = resolvedPaths?.let { "${it.modelName} (${if (it.modelExists) "✓ Found" else "✗ Missing"})" } ?: "Checking..."
-                    Text(
-                        text = modelLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (modelExists) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = binaryPathDraft,
-                        onValueChange = { binaryPathDraft = it },
-                        placeholder = { Text("Default: kokoro.onnx") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            TtsFileUtils.openFileChooser(
-                                title = "Select Kokoro Model File (.onnx)",
-                                allowedExtensions = listOf("onnx", "bin")
-                            ) { file ->
-                                binaryPathDraft = file.absolutePath
-                                ttsService.setKokoroBinaryPath(file.absolutePath)
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        Text("Browse...", fontSize = 12.sp)
-                    }
-                }
-            }
-
-            // Kokoro Voices Path (Requirement 1)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Voices File (.bin)",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    val voicesExist = resolvedPaths?.voicesExist == true
-                    val voicesLabel = resolvedPaths?.let { "${it.voicesName} (${if (it.voicesExist) "✓ Found" else "✗ Missing"})" } ?: "Checking..."
-                    Text(
-                        text = voicesLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (voicesExist) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = voicesPathDraft,
-                        onValueChange = { voicesPathDraft = it },
-                        placeholder = { Text("Default: voices-v1.0.bin") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            TtsFileUtils.openFileChooser(
-                                title = "Select Voices File (.bin)",
-                                allowedExtensions = listOf("bin", "json")
-                            ) { file ->
-                                voicesPathDraft = file.absolutePath
-                                ttsService.setKokoroVoicesPath(file.absolutePath)
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        Text("Browse...", fontSize = 12.sp)
-                    }
-                }
+                val useCudaMode = resolvedPaths?.useCuda ?: prefs.kokoroUseCuda
+                val modeLabel = if (useCudaMode) "CUDA GPU" else "CPU"
+                val runtimeInstalled = resolvedPaths?.runtimeInstalled == true
+                Text(
+                    text = "Runtime ($modeLabel): " + when {
+                        resolvedPaths == null -> "Checking..."
+                        runtimeInstalled -> "Ready ✓"
+                        else -> "Will auto-download (${if (useCudaMode) "~526 MB" else "~89 MB"})"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (runtimeInstalled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val modelStatus = resolvedPaths?.let {
+                    "${it.modelName} (${if (it.modelExists) "✓" else "auto-download"}) • ${it.voicesName} (${if (it.voicesExist) "✓" else "auto-download"})"
+                } ?: "Checking model & voices..."
+                Text(
+                    text = "Model & Voices: $modelStatus",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val phonemizerReady = resolvedPaths?.phonemizerReady == true
+                Text(
+                    text = "Phonemizer: " + when {
+                        resolvedPaths == null -> "Checking..."
+                        phonemizerReady -> resolvedPaths?.phonemizerStatus ?: "Ready ✓"
+                        else -> "Will auto-download with Piper phonemizer"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Configure download folder, custom URLs, or local files in the Advanced tab.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -1123,8 +1050,7 @@ private fun SelectedVoiceCard(
                             fontSize = 10.sp
                         )
                     }
-                } else {
-                    if (voice.engineType == TtsEngineType.PIPER) {
+                } else if (voice.engineType == TtsEngineType.PIPER) {
                         if (!isReady) {
                             OutlinedButton(
                                 onClick = onDownload,
@@ -1142,14 +1068,22 @@ private fun SelectedVoiceCard(
                                 Text("🗑", fontSize = 12.sp)
                             }
                         }
-                    }
-                    Button(
-                        onClick = onTest,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                } else if (voice.engineType == TtsEngineType.KOKORO && !isReady) {
+                    OutlinedButton(
+                        onClick = onDownload,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         modifier = Modifier.height(32.dp)
                     ) {
-                        Text("▶ Test", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("📥 Download", fontSize = 11.sp)
                     }
+                }
+                Button(
+                    enabled = !isDownloading,
+                    onClick = onTest,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("▶ Test", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1273,13 +1207,14 @@ private fun VoiceListRow(
                             fontSize = 9.sp
                         )
                     }
-                } else if (!isReady && voice.engineType == TtsEngineType.PIPER) {
+                } else if (!isReady && (voice.engineType == TtsEngineType.PIPER || voice.engineType == TtsEngineType.KOKORO)) {
                     OutlinedButton(
                         onClick = onDownload,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.height(26.dp)
                     ) {
-                        Text("📥 ${voice.sizeMb.toInt()}MB", fontSize = 10.sp)
+                        val label = if (voice.engineType == TtsEngineType.PIPER) "📥 ${voice.sizeMb.toInt()}MB" else "📥 Download"
+                        Text(label, fontSize = 10.sp)
                     }
                 } else if (isReady) {
                     OutlinedButton(
@@ -1424,5 +1359,562 @@ private fun PlaybackAndCacheSettingsSection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AdvancedSettingsContent(ttsService: TtsService) {
+    val prefs = ttsService.preferences
+    val kokoroMgr = ttsService.kokoroManager
+    val listState = rememberLazyListState()
+
+    var customDownloadDirDraft by remember(prefs.customDownloadDir) { mutableStateOf(prefs.customDownloadDir) }
+    var piperBinaryUrlDraft by remember(prefs.piperBinaryDownloadUrl) { mutableStateOf(prefs.piperBinaryDownloadUrl) }
+    var piperVoicesBaseUrlDraft by remember(prefs.piperVoicesBaseUrl) { mutableStateOf(prefs.piperVoicesBaseUrl) }
+    var kokoroModelUrlDraft by remember(prefs.kokoroModelUrl) { mutableStateOf(prefs.kokoroModelUrl) }
+    var kokoroVoicesUrlDraft by remember(prefs.kokoroVoicesUrl) { mutableStateOf(prefs.kokoroVoicesUrl) }
+    var kokoroCpuRuntimeUrlDraft by remember(prefs.kokoroCpuRuntimeUrl) { mutableStateOf(prefs.kokoroCpuRuntimeUrl) }
+    var kokoroCudaRuntimeUrlDraft by remember(prefs.kokoroCudaRuntimeUrl) { mutableStateOf(prefs.kokoroCudaRuntimeUrl) }
+    var kokoroBinaryPathDraft by remember(prefs.kokoroBinaryPath) { mutableStateOf(prefs.kokoroBinaryPath) }
+    var kokoroVoicesPathDraft by remember(prefs.kokoroVoicesPath) { mutableStateOf(prefs.kokoroVoicesPath) }
+
+    LaunchedEffect(customDownloadDirDraft) {
+        if (customDownloadDirDraft.trim() != prefs.customDownloadDir) {
+            delay(350L.milliseconds)
+            ttsService.setCustomDownloadDir(customDownloadDirDraft)
+        }
+    }
+    LaunchedEffect(piperBinaryUrlDraft) {
+        if (piperBinaryUrlDraft.trim() != prefs.piperBinaryDownloadUrl) {
+            delay(350L.milliseconds)
+            ttsService.setPiperBinaryDownloadUrl(piperBinaryUrlDraft)
+        }
+    }
+    LaunchedEffect(piperVoicesBaseUrlDraft) {
+        if (piperVoicesBaseUrlDraft.trim() != prefs.piperVoicesBaseUrl) {
+            delay(350L.milliseconds)
+            ttsService.setPiperVoicesBaseUrl(piperVoicesBaseUrlDraft)
+        }
+    }
+    LaunchedEffect(kokoroModelUrlDraft) {
+        if (kokoroModelUrlDraft.trim() != prefs.kokoroModelUrl) {
+            delay(350L.milliseconds)
+            ttsService.setKokoroModelUrl(kokoroModelUrlDraft)
+        }
+    }
+    LaunchedEffect(kokoroVoicesUrlDraft) {
+        if (kokoroVoicesUrlDraft.trim() != prefs.kokoroVoicesUrl) {
+            delay(350L.milliseconds)
+            ttsService.setKokoroVoicesUrl(kokoroVoicesUrlDraft)
+        }
+    }
+    LaunchedEffect(kokoroCpuRuntimeUrlDraft) {
+        if (kokoroCpuRuntimeUrlDraft.trim() != prefs.kokoroCpuRuntimeUrl) {
+            delay(350L.milliseconds)
+            ttsService.setKokoroCpuRuntimeUrl(kokoroCpuRuntimeUrlDraft)
+        }
+    }
+    LaunchedEffect(kokoroCudaRuntimeUrlDraft) {
+        if (kokoroCudaRuntimeUrlDraft.trim() != prefs.kokoroCudaRuntimeUrl) {
+            delay(350L.milliseconds)
+            ttsService.setKokoroCudaRuntimeUrl(kokoroCudaRuntimeUrlDraft)
+        }
+    }
+    LaunchedEffect(kokoroBinaryPathDraft) {
+        if (kokoroBinaryPathDraft.trim() != prefs.kokoroBinaryPath) {
+            delay(350L.milliseconds)
+            ttsService.setKokoroBinaryPath(kokoroBinaryPathDraft)
+        }
+    }
+    LaunchedEffect(kokoroVoicesPathDraft) {
+        if (kokoroVoicesPathDraft.trim() != prefs.kokoroVoicesPath) {
+            delay(350L.milliseconds)
+            ttsService.setKokoroVoicesPath(kokoroVoicesPathDraft)
+        }
+    }
+
+    DisposableEffect(ttsService) {
+        onDispose {
+            val currentPrefs = ttsService.preferences
+            if (customDownloadDirDraft.trim() != currentPrefs.customDownloadDir) {
+                ttsService.setCustomDownloadDir(customDownloadDirDraft)
+            }
+            if (piperBinaryUrlDraft.trim() != currentPrefs.piperBinaryDownloadUrl) {
+                ttsService.setPiperBinaryDownloadUrl(piperBinaryUrlDraft)
+            }
+            if (piperVoicesBaseUrlDraft.trim() != currentPrefs.piperVoicesBaseUrl) {
+                ttsService.setPiperVoicesBaseUrl(piperVoicesBaseUrlDraft)
+            }
+            if (kokoroModelUrlDraft.trim() != currentPrefs.kokoroModelUrl) {
+                ttsService.setKokoroModelUrl(kokoroModelUrlDraft)
+            }
+            if (kokoroVoicesUrlDraft.trim() != currentPrefs.kokoroVoicesUrl) {
+                ttsService.setKokoroVoicesUrl(kokoroVoicesUrlDraft)
+            }
+            if (kokoroCpuRuntimeUrlDraft.trim() != currentPrefs.kokoroCpuRuntimeUrl) {
+                ttsService.setKokoroCpuRuntimeUrl(kokoroCpuRuntimeUrlDraft)
+            }
+            if (kokoroCudaRuntimeUrlDraft.trim() != currentPrefs.kokoroCudaRuntimeUrl) {
+                ttsService.setKokoroCudaRuntimeUrl(kokoroCudaRuntimeUrlDraft)
+            }
+            if (kokoroBinaryPathDraft.trim() != currentPrefs.kokoroBinaryPath) {
+                ttsService.setKokoroBinaryPath(kokoroBinaryPathDraft)
+            }
+            if (kokoroVoicesPathDraft.trim() != currentPrefs.kokoroVoicesPath) {
+                ttsService.setKokoroVoicesPath(kokoroVoicesPathDraft)
+            }
+        }
+    }
+
+    val resolvedLocalFiles by produceState<Pair<Pair<String, Boolean>, Pair<String, Boolean>>?>(
+        initialValue = null,
+        key1 = listOf(prefs.kokoroBinaryPath, prefs.kokoroVoicesPath, prefs.customDownloadDir, ttsService.isDownloading)
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val model = kokoroMgr.resolveModelFile(prefs.kokoroBinaryPath)
+            val voices = kokoroMgr.resolveVoicesFile(prefs.kokoroVoicesPath)
+            (model.name to model.exists()) to (voices.name to voices.exists())
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Advanced Download & Engine Configuration",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Customize where TTS engines and voices are saved, override download mirrors, or point Kokoro to local model files.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            customDownloadDirDraft = ""
+                            piperBinaryUrlDraft = ""
+                            piperVoicesBaseUrlDraft = ""
+                            kokoroModelUrlDraft = ""
+                            kokoroVoicesUrlDraft = ""
+                            kokoroCpuRuntimeUrlDraft = ""
+                            kokoroCudaRuntimeUrlDraft = ""
+                            kokoroBinaryPathDraft = ""
+                            kokoroVoicesPathDraft = ""
+                            ttsService.resetAdvancedDownloadSettings()
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Reset All Defaults", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            // Download Target Directory
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Download Target Directory",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (customDownloadDirDraft.isNotBlank()) {
+                                TextButton(
+                                    onClick = {
+                                        customDownloadDirDraft = ""
+                                        ttsService.setCustomDownloadDir("")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("Use Default", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = customDownloadDirDraft,
+                                onValueChange = { customDownloadDirDraft = it },
+                                placeholder = {
+                                    Text(
+                                        text = "Default: ${File(ttsService.appDir, "tts").absolutePath}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    TtsFileUtils.openDirectoryChooser(
+                                        title = "Select TTS Download Directory",
+                                        initialDir = ttsService.resolveTtsDownloadDir(customDownloadDirDraft)
+                                    ) { dir ->
+                                        customDownloadDirDraft = dir.absolutePath
+                                        ttsService.setCustomDownloadDir(dir.absolutePath)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Text("Browse...", fontSize = 12.sp)
+                            }
+                        }
+                        Text(
+                            text = "Active folder: ${ttsService.resolveTtsDownloadDir(customDownloadDirDraft).absolutePath}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Stores Piper binaries (piper/), Piper voice models (voices/), and Kokoro models & ONNX runtimes (kokoro/).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Piper Download Sources
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Piper Download Sources",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        AdvancedUrlField(
+                            label = "Piper Binary Archive URL (.tar.gz / .zip)",
+                            value = piperBinaryUrlDraft,
+                            defaultPlaceholder = ttsService.piperManager.getBinaryDownloadUrl() ?: "Platform default release URL",
+                            onValueChange = { piperBinaryUrlDraft = it },
+                            onReset = {
+                                piperBinaryUrlDraft = ""
+                                ttsService.setPiperBinaryDownloadUrl("")
+                            }
+                        )
+                        AdvancedUrlField(
+                            label = "Piper Voices Base URL",
+                            value = piperVoicesBaseUrlDraft,
+                            defaultPlaceholder = TtsVoiceCatalog.DEFAULT_PIPER_V1_BASE_URL,
+                            onValueChange = { piperVoicesBaseUrlDraft = it },
+                            onReset = {
+                                piperVoicesBaseUrlDraft = ""
+                                ttsService.setPiperVoicesBaseUrl("")
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Kokoro Download Sources
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Kokoro Download Sources",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Leave blank to use default zero-config URLs. Phonemizer downloads automatically from the Piper Binary URL above if espeak-ng is not on PATH.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        AdvancedUrlField(
+                            label = "Kokoro Model URL (.onnx)",
+                            value = kokoroModelUrlDraft,
+                            defaultPlaceholder = KokoroManager.DEFAULT_INT8_MODEL_URL,
+                            onValueChange = { kokoroModelUrlDraft = it },
+                            onReset = {
+                                kokoroModelUrlDraft = ""
+                                ttsService.setKokoroModelUrl("")
+                            }
+                        )
+                        AdvancedUrlField(
+                            label = "Kokoro Voices Bundle URL (.bin)",
+                            value = kokoroVoicesUrlDraft,
+                            defaultPlaceholder = KokoroManager.DEFAULT_VOICES_URL,
+                            onValueChange = { kokoroVoicesUrlDraft = it },
+                            onReset = {
+                                kokoroVoicesUrlDraft = ""
+                                ttsService.setKokoroVoicesUrl("")
+                            }
+                        )
+                        AdvancedUrlField(
+                            label = "Kokoro CPU ONNX Runtime URL (.jar)",
+                            value = kokoroCpuRuntimeUrlDraft,
+                            defaultPlaceholder = KokoroManager.DEFAULT_CPU_RUNTIME_URL,
+                            onValueChange = { kokoroCpuRuntimeUrlDraft = it },
+                            onReset = {
+                                kokoroCpuRuntimeUrlDraft = ""
+                                ttsService.setKokoroCpuRuntimeUrl("")
+                            }
+                        )
+                        AdvancedUrlField(
+                            label = "Kokoro CUDA GPU ONNX Runtime URL (.jar)",
+                            value = kokoroCudaRuntimeUrlDraft,
+                            defaultPlaceholder = KokoroManager.DEFAULT_CUDA_RUNTIME_URL,
+                            onValueChange = { kokoroCudaRuntimeUrlDraft = it },
+                            onReset = {
+                                kokoroCudaRuntimeUrlDraft = ""
+                                ttsService.setKokoroCudaRuntimeUrl("")
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Kokoro Local File Overrides
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Kokoro Local File Overrides (Optional)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        // Model file override
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Kokoro Binary / Model File (.onnx)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val modelPair = resolvedLocalFiles?.first
+                                val modelLabel = modelPair?.let { (name, exists) ->
+                                    "$name (${if (exists) "✓ Found" else "✗ Missing"})"
+                                } ?: "Checking..."
+                                Text(
+                                    text = modelLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (modelPair?.second == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = kokoroBinaryPathDraft,
+                                    onValueChange = { kokoroBinaryPathDraft = it },
+                                    placeholder = { Text("Default: auto-downloaded kokoro-v1.0.int8.onnx") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        TtsFileUtils.openFileChooser(
+                                            title = "Select Kokoro Model File (.onnx)",
+                                            allowedExtensions = listOf("onnx", "bin")
+                                        ) { file ->
+                                            kokoroBinaryPathDraft = file.absolutePath
+                                            ttsService.setKokoroBinaryPath(file.absolutePath)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(36.dp)
+                                ) {
+                                    Text("Browse...", fontSize = 12.sp)
+                                }
+                                if (kokoroBinaryPathDraft.isNotBlank()) {
+                                    TextButton(
+                                        onClick = {
+                                            kokoroBinaryPathDraft = ""
+                                            ttsService.setKokoroBinaryPath("")
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(32.dp)
+                                    ) {
+                                        Text("Clear", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Voices file override
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Kokoro Voices File (.bin)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val voicesPair = resolvedLocalFiles?.second
+                                val voicesLabel = voicesPair?.let { (name, exists) ->
+                                    "$name (${if (exists) "✓ Found" else "✗ Missing"})"
+                                } ?: "Checking..."
+                                Text(
+                                    text = voicesLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (voicesPair?.second == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = kokoroVoicesPathDraft,
+                                    onValueChange = { kokoroVoicesPathDraft = it },
+                                    placeholder = { Text("Default: auto-downloaded voices-v1.0.bin") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        TtsFileUtils.openFileChooser(
+                                            title = "Select Kokoro Voices File (.bin)",
+                                            allowedExtensions = listOf("bin", "json")
+                                        ) { file ->
+                                            kokoroVoicesPathDraft = file.absolutePath
+                                            ttsService.setKokoroVoicesPath(file.absolutePath)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(36.dp)
+                                ) {
+                                    Text("Browse...", fontSize = 12.sp)
+                                }
+                                if (kokoroVoicesPathDraft.isNotBlank()) {
+                                    TextButton(
+                                        onClick = {
+                                            kokoroVoicesPathDraft = ""
+                                            ttsService.setKokoroVoicesPath("")
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(32.dp)
+                                    ) {
+                                        Text("Clear", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalScrollbar(
+            adapter = rememberScrollbarAdapter(listState),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            style = defaultScrollbarStyle().copy(
+                thickness = 8.dp,
+                unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                hoverColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+            )
+        )
+    }
+}
+
+@Composable
+private fun AdvancedUrlField(
+    label: String,
+    value: String,
+    defaultPlaceholder: String,
+    onValueChange: (String) -> Unit,
+    onReset: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (value.isNotBlank()) {
+                TextButton(
+                    onClick = onReset,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(26.dp)
+                ) {
+                    Text("Reset", fontSize = 11.sp)
+                }
+            }
+        }
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            placeholder = {
+                Text(
+                    text = "Default: $defaultPlaceholder",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }

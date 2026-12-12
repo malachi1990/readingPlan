@@ -217,10 +217,16 @@ class TextToSpeechIntegrationTest {
             val defaultPrefs = prefMgr.loadPreferences()
             assertEquals(TtsEngineType.PIPER, defaultPrefs.selectedEngine)
             assertEquals("en_US-lessac-medium", defaultPrefs.selectedVoiceId)
-            assertEquals("", defaultPrefs.kokoroPythonPath)
             assertEquals("", defaultPrefs.kokoroBinaryPath)
             assertEquals("", defaultPrefs.kokoroVoicesPath)
             assertFalse(defaultPrefs.kokoroUseCuda)
+            assertEquals("", defaultPrefs.customDownloadDir)
+            assertEquals("", defaultPrefs.piperBinaryDownloadUrl)
+            assertEquals("", defaultPrefs.piperVoicesBaseUrl)
+            assertEquals("", defaultPrefs.kokoroModelUrl)
+            assertEquals("", defaultPrefs.kokoroVoicesUrl)
+            assertEquals("", defaultPrefs.kokoroCpuRuntimeUrl)
+            assertEquals("", defaultPrefs.kokoroCudaRuntimeUrl)
 
             val updated = TtsPreferences(
                 selectedEngine = TtsEngineType.KOKORO,
@@ -228,10 +234,16 @@ class TextToSpeechIntegrationTest {
                 speechRate = 1.2f,
                 sentenceSilence = 0.3f,
                 autoDownloadVoice = false,
-                kokoroPythonPath = "/usr/bin/python3",
                 kokoroBinaryPath = "/models/kokoro.onnx",
                 kokoroVoicesPath = "/models/voices.bin",
-                kokoroUseCuda = true
+                kokoroUseCuda = true,
+                customDownloadDir = "/custom/tts-downloads",
+                piperBinaryDownloadUrl = "https://mirror.example.com/piper.tar.gz",
+                piperVoicesBaseUrl = "https://mirror.example.com/piper-voices",
+                kokoroModelUrl = "https://mirror.example.com/kokoro.onnx",
+                kokoroVoicesUrl = "https://mirror.example.com/voices.bin",
+                kokoroCpuRuntimeUrl = "https://mirror.example.com/ort-cpu.jar",
+                kokoroCudaRuntimeUrl = "https://mirror.example.com/ort-gpu.jar"
             )
             prefMgr.savePreferences(updated)
 
@@ -241,10 +253,16 @@ class TextToSpeechIntegrationTest {
             assertEquals(1.2f, reloaded.speechRate, 0.01f)
             assertEquals(0.3f, reloaded.sentenceSilence, 0.01f)
             assertFalse(reloaded.autoDownloadVoice)
-            assertEquals("/usr/bin/python3", reloaded.kokoroPythonPath)
             assertEquals("/models/kokoro.onnx", reloaded.kokoroBinaryPath)
             assertEquals("/models/voices.bin", reloaded.kokoroVoicesPath)
             assertTrue(reloaded.kokoroUseCuda)
+            assertEquals("/custom/tts-downloads", reloaded.customDownloadDir)
+            assertEquals("https://mirror.example.com/piper.tar.gz", reloaded.piperBinaryDownloadUrl)
+            assertEquals("https://mirror.example.com/piper-voices", reloaded.piperVoicesBaseUrl)
+            assertEquals("https://mirror.example.com/kokoro.onnx", reloaded.kokoroModelUrl)
+            assertEquals("https://mirror.example.com/voices.bin", reloaded.kokoroVoicesUrl)
+            assertEquals("https://mirror.example.com/ort-cpu.jar", reloaded.kokoroCpuRuntimeUrl)
+            assertEquals("https://mirror.example.com/ort-gpu.jar", reloaded.kokoroCudaRuntimeUrl)
         } finally {
             tempDir.deleteRecursively()
         }
@@ -254,26 +272,32 @@ class TextToSpeechIntegrationTest {
     fun testKokoroPathResolutionAndCustomConfiguration() {
         val tempDir = Files.createTempDirectory("kokoro_path_test").toFile()
         try {
-            val kokoroMgr = KokoroManager(tempDir)
-
-            // Test custom python path resolution
-            val fakePython = File(tempDir, "custom_python3").apply { writeText("#!/bin/sh") }
-            val resolvedPy = kokoroMgr.resolvePythonPath(fakePython.absolutePath)
-            assertEquals(fakePython.absolutePath, resolvedPy)
-
-            // Test default fallback
-            val defaultPy = kokoroMgr.resolvePythonPath("")
-            assertTrue(defaultPy.isNotBlank())
+            val kokoroMgr = KokoroManager(tempDir, phonemizerOverride = { _, _ -> "həloʊ" })
+            assertFalse(kokoroMgr.isAvailable())
 
             // Test custom model path resolution
-            val fakeModel = File(tempDir, "custom_kokoro.onnx").apply { writeBytes(ByteArray(10)) }
+            val fakeModel = File(tempDir, "custom_kokoro.onnx").apply { writeBytes(ByteArray(2048)) }
             val resolvedModel = kokoroMgr.resolveModelFile(fakeModel.absolutePath)
             assertEquals(fakeModel.absolutePath, resolvedModel.absolutePath)
 
             // Test custom voices path resolution
-            val fakeVoices = File(tempDir, "custom_voices.bin").apply { writeBytes(ByteArray(10)) }
+            val fakeVoices = File(tempDir, "custom_voices.bin").apply { writeBytes(ByteArray(2048)) }
             val resolvedVoices = kokoroMgr.resolveVoicesFile(fakeVoices.absolutePath)
             assertEquals(fakeVoices.absolutePath, resolvedVoices.absolutePath)
+
+            // Without a downloaded runtime JAR, Kokoro is still not available
+            assertFalse(kokoroMgr.isAvailable(fakeModel.absolutePath, fakeVoices.absolutePath, useCuda = false))
+
+            // Install mock CPU ORT JAR with expected class entry
+            val cpuRuntimeJar = kokoroMgr.runtimeJarFile(useCuda = false).apply { parentFile.mkdirs() }
+            ZipOutputStream(cpuRuntimeJar.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("ai/onnxruntime/OrtEnvironment.class"))
+                zos.write(ByteArray(4096) { idx -> ((idx * 31) xor (idx ushr 3)).toByte() })
+                zos.closeEntry()
+            }
+            kokoroMgr.invalidateCache()
+            assertTrue(kokoroMgr.isAvailable(fakeModel.absolutePath, fakeVoices.absolutePath, useCuda = false))
+            assertFalse(kokoroMgr.isAvailable(fakeModel.absolutePath, fakeVoices.absolutePath, useCuda = true))
         } finally {
             tempDir.deleteRecursively()
         }
@@ -548,61 +572,64 @@ class TextToSpeechIntegrationTest {
 
     @Test
     fun testKokoroPersistentWorkerReusesProcessAndAutoStopsWhenIdle() = runBlocking {
-        if (System.getProperty("os.name").lowercase().contains("win")) return@runBlocking
         val tempDir = withContext(Dispatchers.IO) {
-            Files.createTempDirectory("kokoro_worker_test").toFile()
+            Files.createTempDirectory("kokoro_ort_engine_test").toFile()
         }
-        val startCountFile = File(tempDir, "worker_starts.txt")
-        val mockPython = File(tempDir, "mock_python.sh").apply {
-            writeText(
-                """
-                #!/bin/sh
-                if [ "${'$'}1" = "-c" ]; then
-                    exit 0
-                fi
-                echo "start" >> "${startCountFile.absolutePath}"
-                echo '{"ready": true}'
-                while IFS= read -r line; do
-                    case "${'$'}line" in
-                        *'"cmd":"quit"'*)
-                            echo '{"ok": true}'
-                            exit 0
-                            ;;
-                        *)
-                            out_path=$(printf '%s\n' "${'$'}line" | sed -n 's/.*"out_path":"\([^"]*\)".*/\1/p')
-                            printf 'RIFFmockwav' > "${'$'}out_path"
-                            echo '{"ok": true, "provider_info": "Active providers: [CPUExecutionProvider]"}'
-                            ;;
-                    esac
-                done
-                """.trimIndent()
-            )
-            setExecutable(true)
-        }
+        val kokoroDir = File(tempDir, "tts/kokoro").apply { mkdirs() }
+        File(kokoroDir, "kokoro.onnx").writeBytes(ByteArray(2048))
+        val voicesFile = File(kokoroDir, "voices-v1.0.bin")
+        writeMockVoicesZip(voicesFile, listOf("af_bella", "bf_emma"))
 
-        val kokoroMgr = KokoroManager(tempDir, workerIdleTimeoutMs = 350L)
+        var engineCreations = 0
+        var engineCloses = 0
+        val capturedTokenLengths = mutableListOf<Int>()
+
+        val kokoroMgr = KokoroManager(
+            appDir = tempDir,
+            workerIdleTimeoutMs = 350L,
+            phonemizerOverride = { text, _ ->
+                if (text.contains("First")) "fˈɜːst vˈɜːs." else "sˈɛkənd vˈɜːs."
+            },
+            engineFactory = { _ ->
+                engineCreations++
+                object : KokoroManager.KokoroOnnxEngine {
+                    override fun infer(paddedTokens: LongArray, style: FloatArray, speed: Float): FloatArray {
+                        assertEquals(0L, paddedTokens.first())
+                        assertEquals(0L, paddedTokens.last())
+                        assertEquals(256, style.size)
+                        capturedTokenLengths.add(paddedTokens.size)
+                        return FloatArray(2400) { idx -> sin(idx * 0.1).toFloat() * 0.5f }
+                    }
+
+                    override fun close() {
+                        engineCloses++
+                    }
+                }
+            }
+        )
+
         try {
-            val voice = TtsVoiceCatalog.KOKORO_VOICES.first()
+            val voice = TtsVoiceCatalog.findVoice("af_bella")
             val out1 = File(tempDir, "out1.wav")
             val out2 = File(tempDir, "out2.wav")
 
-            val res1 = kokoroMgr.synthesize("First verse.", out1, voice, configuredPython = mockPython.absolutePath)
+            val res1 = kokoroMgr.synthesize("First verse.", out1, voice)
             assertTrue(res1.isSuccess, "First synthesis failed: ${res1.exceptionOrNull()?.message}")
-            assertTrue(out1.exists() && out1.length() > 0)
+            assertTrue(out1.exists() && out1.length() > 44)
 
-            val res2 = kokoroMgr.synthesize("Second verse.", out2, voice, configuredPython = mockPython.absolutePath)
+            val res2 = kokoroMgr.synthesize("Second verse.", out2, voice)
             assertTrue(res2.isSuccess, "Second synthesis failed: ${res2.exceptionOrNull()?.message}")
-            assertTrue(out2.exists() && out2.length() > 0)
+            assertTrue(out2.exists() && out2.length() > 44)
 
-            // Persistent worker must be reused across both calls (only 1 process start)
-            assertEquals(1, startCountFile.readLines().size, "Worker should be started only once across requests")
-            assertTrue(kokoroMgr.isWorkerRunning, "Worker should still be alive right after synthesis")
+            assertEquals(1, engineCreations, "ORT session should be created once across requests")
+            assertEquals(2, capturedTokenLengths.size)
+            assertTrue(kokoroMgr.isWorkerRunning, "ORT session should stay active right after synthesis")
 
-            // Wait past idle timeout and confirm worker stops automatically
             delay(650.milliseconds)
-            assertFalse(kokoroMgr.isWorkerRunning, "Worker should shut down automatically after idle timeout")
+            assertFalse(kokoroMgr.isWorkerRunning, "ORT session should close automatically after idle timeout")
+            assertEquals(1, engineCloses)
         } finally {
-            kokoroMgr.shutdownWorker()
+            kokoroMgr.release()
             tempDir.deleteRecursively()
         }
     }
@@ -614,7 +641,7 @@ class TextToSpeechIntegrationTest {
         val service = TtsService(appDir)
 
         val kokoroVoice = TtsVoiceCatalog.KOKORO_VOICES.first()
-        if (service.kokoroManager.isAvailable()) {
+        if (service.kokoroManager.isAvailable(useCuda = false)) {
             val sampleText = "In the beginning was the Word."
 
             // 1. Non-CUDA synthesis (existing script logic)
@@ -629,20 +656,47 @@ class TextToSpeechIntegrationTest {
             assertTrue(nonCudaRes.isSuccess, "Non-CUDA synthesis should succeed: ${nonCudaRes.exceptionOrNull()?.message}")
             assertTrue(nonCudaOut.exists() && nonCudaOut.length() > 1024)
 
-            // 2. CUDA synthesis
-            service.setKokoroUseCuda(true)
+            // 2. CUDA synthesis (only when CUDA runtime JAR is installed)
             val cudaOut = File(service.cacheDir, "test_cuda.wav")
-            val cudaRes = service.kokoroManager.synthesize(
+            if (service.kokoroManager.isAvailable(useCuda = true)) {
+                service.setKokoroUseCuda(true)
+                val cudaRes = service.kokoroManager.synthesize(
+                    text = sampleText,
+                    outputWav = cudaOut,
+                    voice = kokoroVoice,
+                    useCuda = true
+                )
+                assertTrue(cudaRes.isSuccess, "CUDA synthesis should succeed or fallback gracefully: ${cudaRes.exceptionOrNull()?.message}")
+                assertTrue(cudaOut.exists() && cudaOut.length() > 1024)
+            }
+
+            // 3. British English (en-gb -> en) and French (fr-fr -> fr) voice phonemization
+            val ukVoice = TtsVoiceCatalog.findVoice("bf_emma")
+            val ukOut = File(service.cacheDir, "test_uk.wav")
+            val ukRes = service.kokoroManager.synthesize(
                 text = sampleText,
-                outputWav = cudaOut,
-                voice = kokoroVoice,
-                useCuda = true
+                outputWav = ukOut,
+                voice = ukVoice,
+                useCuda = false
             )
-            assertTrue(cudaRes.isSuccess, "CUDA synthesis should succeed or fallback gracefully: ${cudaRes.exceptionOrNull()?.message}")
-            assertTrue(cudaOut.exists() && cudaOut.length() > 1024)
+            assertTrue(ukRes.isSuccess, "UK Kokoro synthesis (bf_emma) should succeed: ${ukRes.exceptionOrNull()?.message}")
+            assertTrue(ukOut.exists() && ukOut.length() > 1024)
+
+            val frVoice = TtsVoiceCatalog.findVoice("ff_siwis")
+            val frOut = File(service.cacheDir, "test_fr.wav")
+            val frRes = service.kokoroManager.synthesize(
+                text = "Bonjour le monde.",
+                outputWav = frOut,
+                voice = frVoice,
+                useCuda = false
+            )
+            assertTrue(frRes.isSuccess, "French Kokoro synthesis (ff_siwis) should succeed: ${frRes.exceptionOrNull()?.message}")
+            assertTrue(frOut.exists() && frOut.length() > 1024)
 
             nonCudaOut.delete()
             cudaOut.delete()
+            ukOut.delete()
+            frOut.delete()
         }
     }
 
@@ -852,55 +906,321 @@ class TextToSpeechIntegrationTest {
         assertEquals(KokoroManager.resolveKokoroLang("ef_dora"), "es" to "e")
         assertEquals(KokoroManager.resolveKokoroLang("ff_siwis"), "fr-fr" to "f")
 
+        // Verify tokenizer and chunking
+        val tokens = KokoroTokenizer.tokenizeUnpadded("həloʊ.")
+        assertTrue(tokens.isNotEmpty())
+        val padded = KokoroTokenizer.padWithBosEos(tokens)
+        assertEquals(0L, padded.first())
+        assertEquals(0L, padded.last())
+        assertEquals(tokens.size + 2, padded.size)
+
+        val longPhonemes = List(20) { "ɪn ðə bɪɡˈɪnɪŋ." }.joinToString(" ")
+        val chunks = KokoroTokenizer.splitPhonemes(longPhonemes, maxLength = 80)
+        assertTrue(chunks.size >= 4)
+        assertTrue(chunks.all { it.length <= 80 })
+
+        // Verify piper_phonemize voice normalization and JSON parser
+        val phonemizer = KokoroPhonemizer(File("."))
+        assertEquals("en", phonemizer.normalizeVoiceForPiperPhonemize("en-gb"))
+        assertEquals("fr", phonemizer.normalizeVoiceForPiperPhonemize("fr-fr"))
+        assertEquals("cmn", phonemizer.normalizeVoiceForPiperPhonemize("zh"))
+        assertEquals("en-us", phonemizer.normalizeVoiceForPiperPhonemize("en-us"))
+        assertEquals("pt-br", phonemizer.normalizeVoiceForPiperPhonemize("pt-br"))
+        val parsed = phonemizer.parsePiperPhonemizeLine(
+            """{"phonemes":["ɪ","n"," ","ð","ə","."]}"""
+        )
+        assertEquals("ɪn ðə.", parsed)
+
         val tempDir = withContext(Dispatchers.IO) {
             Files.createTempDirectory("kokoro_bin_test")
         }.toFile()
         try {
-            val mgr = KokoroManager(tempDir)
-            val binFile = File(tempDir, "custom_voices.bin")
-            ZipOutputStream(binFile.outputStream()).use { zos ->
-                listOf("af_heart.npy", "bf_emma.npy", "bm_custom.npy").forEach { entryName ->
-                    zos.putNextEntry(ZipEntry(entryName))
-                    zos.write(byteArrayOf(1, 2, 3, 4))
-                    zos.closeEntry()
+            val capturedLangs = mutableListOf<String>()
+            val mgr = KokoroManager(
+                appDir = tempDir,
+                phonemizerOverride = { _, lang ->
+                    capturedLangs.add(lang)
+                    "ɪn ðə bɪɡˈɪnɪŋ."
+                },
+                engineFactory = { _ ->
+                    object : KokoroManager.KokoroOnnxEngine {
+                        override fun infer(paddedTokens: LongArray, style: FloatArray, speed: Float): FloatArray =
+                            FloatArray(1200) { 0.25f }
+                        override fun close() {}
+                    }
                 }
-            }
+            )
+            val modelFile = File(mgr.kokoroDir, "kokoro.onnx").apply { writeBytes(ByteArray(2048)) }
+            val binFile = File(tempDir, "custom_voices.bin")
+            writeMockVoicesZip(binFile, listOf("af_heart", "bf_emma", "bm_custom"))
 
             val discovered = mgr.listVoiceIdsFromBin(binFile.absolutePath)
             assertEquals(setOf("af_heart", "bf_emma", "bm_custom"), discovered)
 
-            if (!System.getProperty("os.name").lowercase().contains("win")) {
-                val capturedReqFile = File(tempDir, "captured_req.txt")
-                val mockPython = File(tempDir, "mock_python.sh").apply {
-                    writeText(
-                        """
-                        #!/bin/sh
-                        if [ "${'$'}1" = "-c" ]; then exit 0; fi
-                        echo '{"ready": true}'
-                        while IFS= read -r line; do
-                            case "${'$'}line" in
-                                *'"cmd":"quit"'*) echo '{"ok": true}'; exit 0 ;;
-                                *)
-                                    printf '%s\n' "${'$'}line" > "${capturedReqFile.absolutePath}"
-                                    out_path=$(printf '%s\n' "${'$'}line" | sed -n 's/.*"out_path":"\([^"]*\)".*/\1/p')
-                                    printf 'RIFFmockwav' > "${'$'}out_path"
-                                    echo '{"ok": true}'
-                                    ;;
-                            esac
-                        done
-                        """.trimIndent()
-                    )
-                    setExecutable(true)
-                }
-                val ukVoice = TtsVoiceCatalog.findVoice("bf_emma")
-                val outWav = File(tempDir, "uk.wav")
-                val res = mgr.synthesize("In the beginning", outWav, ukVoice, configuredPython = mockPython.absolutePath)
-                assertTrue(res.isSuccess)
-                assertTrue(capturedReqFile.readText().contains("\"lang\":\"en-gb\""))
+            // Verify NpyReader loads exact frame slice
+            val voiceTable = KokoroNpyReader.loadVoice(binFile, "bf_emma")
+            assertEquals(510, voiceTable.numFrames)
+            assertEquals(256, voiceTable.dim)
+            assertEquals(1000.0f, voiceTable.styleFor(0)[0], 0.0001f)
+            assertEquals(1005.0f, voiceTable.styleFor(5)[0], 0.0001f)
+
+            val ukVoice = TtsVoiceCatalog.findVoice("bf_emma")
+            val outWav = File(tempDir, "uk.wav")
+            val res = mgr.synthesize(
+                "In the beginning",
+                outWav,
+                ukVoice,
+                configuredModel = modelFile.absolutePath,
+                configuredVoices = binFile.absolutePath
+            )
+            assertTrue(res.isSuccess, "Synthesis failed: ${res.exceptionOrNull()?.message}")
+            assertEquals(listOf("en-gb"), capturedLangs)
+            mgr.shutdownWorker()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testKokoroRuntimeSelectionAvailabilityAndChildWorker() = runBlocking {
+        val tempDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("kokoro_runtime_test")
+        }.toFile()
+        try {
+            val mgr = KokoroManager(
+                appDir = tempDir,
+                phonemizerOverride = { _, _ -> "həloʊ." }
+            )
+            assertEquals(KokoroManager.DEFAULT_CPU_RUNTIME_URL, mgr.runtimeDownloadUrl(useCuda = false))
+            assertEquals(KokoroManager.DEFAULT_CUDA_RUNTIME_URL, mgr.runtimeDownloadUrl(useCuda = true))
+            assertTrue(mgr.runtimeJarFile(useCuda = false).name.contains("onnxruntime-"))
+            assertTrue(mgr.runtimeJarFile(useCuda = true).name.contains("onnxruntime_gpu-"))
+
+            File(mgr.kokoroDir, "kokoro-v1.0.int8.onnx").writeBytes(ByteArray(2048))
+            val voicesFile = File(mgr.kokoroDir, "voices-v1.0.bin")
+            writeMockVoicesZip(voicesFile, listOf("af_heart"))
+
+            // Neither CPU nor CUDA runtime installed yet -> unavailable for both modes
+            assertFalse(mgr.isRuntimeInstalled(useCuda = false))
+            assertFalse(mgr.isRuntimeInstalled(useCuda = true))
+            assertFalse(mgr.isAvailable(useCuda = false))
+            assertFalse(mgr.isAvailable(useCuda = true))
+
+            // Install CPU runtime JAR (real ORT JAR from desktopTest classpath)
+            val testOrtJar = File(ai.onnxruntime.OrtEnvironment::class.java.protectionDomain.codeSource.location.toURI())
+            assertTrue(testOrtJar.exists() && testOrtJar.isFile)
+            val cpuJarTarget = mgr.runtimeJarFile(useCuda = false).apply { parentFile.mkdirs() }
+            Files.copy(testOrtJar.toPath(), cpuJarTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            mgr.invalidateCache()
+
+            assertTrue(mgr.isRuntimeInstalled(useCuda = false))
+            assertFalse(mgr.isRuntimeInstalled(useCuda = true))
+            assertTrue(mgr.isAvailable(useCuda = false))
+            assertFalse(mgr.isAvailable(useCuda = true))
+
+            // Requesting CUDA synthesis without CUDA runtime fails clearly
+            val voice = TtsVoiceCatalog.findVoice("af_heart")
+            val missingCudaRes = mgr.synthesize("Hello", File(tempDir, "cuda_missing.wav"), voice, useCuda = true)
+            assertTrue(missingCudaRes.isFailure)
+            assertTrue(missingCudaRes.exceptionOrNull()?.message?.contains("CUDA", ignoreCase = true) == true)
+
+            // Launching ChildProcessOrtEngine against dummy model proves child JVM + KokoroOrtWorker + ORT init work end-to-end
+            val workerInitRes = mgr.synthesize("Hello", File(tempDir, "dummy.wav"), voice, useCuda = false)
+            assertTrue(workerInitRes.isFailure)
+            val errMsg = workerInitRes.exceptionOrNull()?.message.orEmpty()
+            assertTrue(
+                errMsg.contains("Kokoro worker initialization failed", ignoreCase = true) ||
+                    errMsg.contains("Protobuf", ignoreCase = true) ||
+                    errMsg.contains("Load model", ignoreCase = true),
+                "Expected structured ORT worker model error, got: $errMsg"
+            )
+            assertFalse(mgr.isWorkerRunning)
+
+            // Verify TtsService kokoroUseCuda preference toggling
+            val svc = TtsService(tempDir)
+            svc.setKokoroUseCuda(false, autoDownloadIfKokoroSelected = false)
+            assertFalse(svc.preferences.kokoroUseCuda)
+            svc.setKokoroUseCuda(true, autoDownloadIfKokoroSelected = false)
+            assertTrue(svc.preferences.kokoroUseCuda)
+            svc.release()
+
+            // If real Kokoro model & voices exist in user home, verify full child JVM synthesis end-to-end
+            val realKokoroDir = File(System.getProperty("user.home"), ".bibleReadingPlan/tts/kokoro")
+            val realModel = File(realKokoroDir, "kokoro-v1.0.int8.onnx")
+            val realVoices = File(realKokoroDir, "voices-v1.0.bin")
+            if (realModel.exists() && realVoices.exists()) {
+                val realOut = File(tempDir, "real_child_worker.wav")
+                val realRes = mgr.synthesize(
+                    text = "Hello world.",
+                    outputWav = realOut,
+                    voice = voice,
+                    configuredModel = realModel.absolutePath,
+                    configuredVoices = realVoices.absolutePath,
+                    useCuda = false
+                )
+                assertTrue(realRes.isSuccess, "Child JVM worker synthesis failed: ${realRes.exceptionOrNull()?.message}")
+                assertTrue(realOut.exists() && realOut.length() > 1024)
+                assertTrue(mgr.isWorkerRunning)
                 mgr.shutdownWorker()
+                assertFalse(mgr.isWorkerRunning)
             }
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testCustomDownloadDirectoryAndDownloadSourceConfiguration() = runBlocking {
+        val appDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("tts_custom_dir_app").toFile()
+        }
+        val customDir = withContext(Dispatchers.IO) {
+            Files.createTempDirectory("tts_custom_dir_target").toFile()
+        }
+        try {
+            val service = TtsService(appDir, autoDownloadKokoroOnSelect = false)
+            try {
+                val defaultTtsDir = File(appDir, "tts")
+                assertEquals(defaultTtsDir.absolutePath, service.resolveTtsDownloadDir().absolutePath)
+                assertEquals(File(defaultTtsDir, "piper").absolutePath, service.piperManager.piperDir.absolutePath)
+                assertEquals(File(defaultTtsDir, "voices").absolutePath, service.piperManager.voicesDir.absolutePath)
+                assertEquals(File(defaultTtsDir, "kokoro").absolutePath, service.kokoroManager.kokoroDir.absolutePath)
+
+                // Verify Piper voice URL rewriting with custom base URL
+                val lessac = TtsVoiceCatalog.findVoice("en_US-lessac-medium")
+                val (defaultModelUrl, defaultConfigUrl) = service.piperManager.resolveVoiceDownloadUrls(lessac, "")
+                assertEquals(lessac.downloadUrl, defaultModelUrl)
+                assertEquals(lessac.configDownloadUrl, defaultConfigUrl)
+
+                val (mirrorModelUrl, mirrorConfigUrl) = service.piperManager.resolveVoiceDownloadUrls(
+                    lessac,
+                    "https://mirror.example.com/piper-voices/"
+                )
+                assertTrue(mirrorModelUrl.startsWith("https://mirror.example.com/piper-voices/en/en_US/"))
+                assertTrue(mirrorConfigUrl.endsWith(".onnx.json"))
+
+                // Switch target download directory
+                service.setCustomDownloadDir(customDir.absolutePath)
+                assertEquals(customDir.absolutePath, service.resolveTtsDownloadDir().absolutePath)
+                assertEquals(File(customDir, "piper").absolutePath, service.piperManager.piperDir.absolutePath)
+                assertEquals(File(customDir, "voices").absolutePath, service.piperManager.voicesDir.absolutePath)
+                assertEquals(File(customDir, "kokoro").absolutePath, service.kokoroManager.kokoroDir.absolutePath)
+                assertEquals(File(defaultTtsDir, "cache").absolutePath, service.cacheDir.absolutePath)
+
+                // Place Kokoro files into custom download directory + configure custom URLs
+                val kokoroSubDir = File(customDir, "kokoro").apply { mkdirs() }
+                val modelBytes = ByteArray(2048) { idx -> (idx % 251).toByte() }
+                val voicesFile = File(kokoroSubDir, "voices-v1.0.bin")
+                writeMockVoicesZip(voicesFile, listOf("af_heart"))
+                val modelFile = File(kokoroSubDir, "kokoro-v1.0.int8.onnx").apply { writeBytes(modelBytes) }
+                assertTrue(modelFile.exists())
+
+                val resolvedModel = service.kokoroManager.resolveModelFile()
+                val resolvedVoices = service.kokoroManager.resolveVoicesFile()
+                assertEquals(modelFile.absolutePath, resolvedModel.absolutePath)
+                assertEquals(voicesFile.absolutePath, resolvedVoices.absolutePath)
+
+                // Verify local HTTP server 1-click download into custom directory
+                val downloadedRuntimeDir = Files.createTempDirectory("kokoro_dl_target").toFile()
+                val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+                try {
+                    val mockJarBytes = java.io.ByteArrayOutputStream().use { baos ->
+                        ZipOutputStream(baos).use { zos ->
+                            zos.putNextEntry(ZipEntry("ai/onnxruntime/OrtEnvironment.class"))
+                            zos.write(ByteArray(4096) { idx -> ((idx * 31) xor (idx ushr 3)).toByte() })
+                            zos.closeEntry()
+                        }
+                        baos.toByteArray()
+                    }
+                    val mockVoicesBytes = File(kokoroSubDir, "voices-v1.0.bin").readBytes()
+                    server.createContext("/kokoro.onnx") { ex ->
+                        ex.sendResponseHeaders(200, modelBytes.size.toLong())
+                        ex.responseBody.use { it.write(modelBytes) }
+                    }
+                    server.createContext("/voices.bin") { ex ->
+                        ex.sendResponseHeaders(200, mockVoicesBytes.size.toLong())
+                        ex.responseBody.use { it.write(mockVoicesBytes) }
+                    }
+                    server.createContext("/ort-cpu.jar") { ex ->
+                        ex.sendResponseHeaders(200, mockJarBytes.size.toLong())
+                        ex.responseBody.use { it.write(mockJarBytes) }
+                    }
+                    server.start()
+                    val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+                    val dlMgr = KokoroManager(
+                        appDir = downloadedRuntimeDir,
+                        phonemizerOverride = { _, _ -> "həloʊ." }
+                    )
+                    val dlRes = dlMgr.downloadModelAndVoices(
+                        useCuda = false,
+                        customModelUrl = "$baseUrl/kokoro.onnx",
+                        customVoicesUrl = "$baseUrl/voices.bin",
+                        customCpuRuntimeUrl = "$baseUrl/ort-cpu.jar"
+                    )
+                    assertTrue(dlRes.isSuccess, "1-click download failed: ${dlRes.exceptionOrNull()?.message}")
+                    assertTrue(dlMgr.isRuntimeInstalled(useCuda = false))
+                    assertTrue(dlMgr.isAvailable(useCuda = false))
+                } finally {
+                    server.stop(0)
+                    downloadedRuntimeDir.deleteRecursively()
+                }
+
+                // Verify custom URL setters + resetAdvancedDownloadSettings
+                service.setPiperBinaryDownloadUrl("https://mirror.example.com/piper.tar.gz")
+                service.setPiperVoicesBaseUrl("https://mirror.example.com/voices")
+                service.setKokoroModelUrl("https://mirror.example.com/model.onnx")
+                service.setKokoroVoicesUrl("https://mirror.example.com/voices.bin")
+                service.setKokoroCpuRuntimeUrl("https://mirror.example.com/cpu.jar")
+                service.setKokoroCudaRuntimeUrl("https://mirror.example.com/cuda.jar")
+                service.setKokoroBinaryPath("/tmp/custom.onnx")
+                service.setKokoroVoicesPath("/tmp/custom.bin")
+                assertEquals("https://mirror.example.com/model.onnx", service.preferences.kokoroModelUrl)
+
+                service.resetAdvancedDownloadSettings()
+                assertEquals("", service.preferences.customDownloadDir)
+                assertEquals("", service.preferences.piperBinaryDownloadUrl)
+                assertEquals("", service.preferences.piperVoicesBaseUrl)
+                assertEquals("", service.preferences.kokoroModelUrl)
+                assertEquals("", service.preferences.kokoroVoicesUrl)
+                assertEquals("", service.preferences.kokoroCpuRuntimeUrl)
+                assertEquals("", service.preferences.kokoroCudaRuntimeUrl)
+                assertEquals("", service.preferences.kokoroBinaryPath)
+                assertEquals("", service.preferences.kokoroVoicesPath)
+                assertEquals(defaultTtsDir.absolutePath, service.resolveTtsDownloadDir().absolutePath)
+            } finally {
+                service.release()
+            }
+        } finally {
+            appDir.deleteRecursively()
+            customDir.deleteRecursively()
+        }
+    }
+
+    private fun writeMockVoicesZip(zipFile: File, voiceIds: List<String>) {
+        ZipOutputStream(zipFile.outputStream()).use { zos ->
+            voiceIds.forEachIndexed { vIdx, id ->
+                zos.putNextEntry(ZipEntry("$id.npy"))
+                val headerText = "{'descr': '<f4', 'fortran_order': False, 'shape': (510, 1, 256), }"
+                var headerBytes = headerText.toByteArray(Charsets.US_ASCII)
+                val padLen = (16 - ((10 + headerBytes.size + 1) % 16)) % 16
+                headerBytes = headerBytes + ByteArray(padLen) { ' '.code.toByte() } + byteArrayOf('\n'.code.toByte())
+                val buf = java.nio.ByteBuffer.allocate(10 + headerBytes.size + 510 * 256 * 4)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                buf.put(byteArrayOf(0x93.toByte(), 'N'.code.toByte(), 'U'.code.toByte(), 'M'.code.toByte(), 'P'.code.toByte(), 'Y'.code.toByte()))
+                buf.put(1.toByte())
+                buf.put(0.toByte())
+                buf.putShort(headerBytes.size.toShort())
+                buf.put(headerBytes)
+                for (frame in 0 until 510) {
+                    val value = (vIdx * 1000 + frame).toFloat()
+                    for (dim in 0 until 256) {
+                        buf.putFloat(value)
+                    }
+                }
+                zos.write(buf.array())
+                zos.closeEntry()
+            }
         }
     }
 }

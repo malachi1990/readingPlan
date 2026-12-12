@@ -11,12 +11,14 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import org.bible.reading.diagnostics.UiDiagnostics
+import org.bible.reading.tts.KokoroManager
 import org.bible.reading.ui.LinuxWindowGeometrySync
 import org.bible.reading.ui.PlanState
 import java.io.File
 
 fun main() {
     // Writes ~/.bibleReadingPlan/logs/ui-diagnostics.log when enabled (-Dbrp.uiDiag=true or BRP_UI_DIAG=1)
+    KokoroManager.preloadNativeRuntimeOnLinux()
     UiDiagnostics.install(File(System.getProperty("user.home"), ".bibleReadingPlan"))
     application {
         val planState = remember { PlanState() }
