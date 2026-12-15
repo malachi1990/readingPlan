@@ -2,6 +2,22 @@ name: Package Desktop Distributions
 
 on:
   workflow_dispatch:
+    inputs:
+      build_windows:
+        description: 'Build Windows (.exe)'
+        type: boolean
+        required: false
+        default: true
+      build_macos:
+        description: 'Build macOS arm64 (.dmg)'
+        type: boolean
+        required: false
+        default: true
+      build_linux:
+        description: 'Build Linux (.flatpak)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -9,6 +25,7 @@ permissions:
 jobs:
   package-windows-exe:
     name: Windows (.exe)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_windows }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -35,6 +52,7 @@ jobs:
 
   package-macos-arm64-dmg:
     name: macOS arm64 (.dmg)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_macos }}
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -71,6 +89,7 @@ jobs:
 
   package-linux-flatpak:
     name: Linux (.flatpak)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_linux }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -104,7 +123,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && contains(needs.*.result, 'success') }}
     needs:
       - package-windows-exe
       - package-macos-arm64-dmg
