@@ -334,19 +334,65 @@ class KokoroManager(
         return !isMac && !isArm64
     }
 
-    fun isNvidiaGpuPresent(): Boolean {
-        val isWin = System.getProperty("os.name").lowercase().contains("win")
+    fun isNvidiaGpuPresent(): Boolean = isNvidiaGpuPresent(
+        osName = System.getProperty("os.name").orEmpty(),
+        pathEnv = System.getenv("PATH"),
+        rootPrefix = File("")
+    )
+
+    internal fun isNvidiaGpuPresent(
+        osName: String,
+        pathEnv: String?,
+        rootPrefix: File
+    ): Boolean {
+        fun resolvePath(path: String): File =
+            if (rootPrefix.path.isEmpty()) File(path) else File(rootPrefix, path.trimStart('/', '\\'))
+
+        val isWin = osName.lowercase().contains("win")
         val exeName = if (isWin) "nvidia-smi.exe" else "nvidia-smi"
-        val pathDirs = System.getenv("PATH")?.split(File.pathSeparator).orEmpty()
+        val pathDirs = pathEnv?.split(File.pathSeparator).orEmpty().filter { it.isNotBlank() }
         if (pathDirs.any { File(it, exeName).let { f -> f.exists() && f.isFile } }) {
             return true
         }
+
         val standardCandidates = if (isWin) {
-            listOf("C:\\Windows\\System32\\nvidia-smi.exe")
+            listOf(
+                "C:\\Windows\\System32\\nvidia-smi.exe",
+                "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
+                "C:\\Windows\\System32\\nvcuda.dll"
+            )
         } else {
-            listOf("/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi")
+            listOf(
+                "/usr/bin/nvidia-smi",
+                "/usr/local/bin/nvidia-smi",
+                "/opt/nvidia/bin/nvidia-smi",
+                "/run/host/usr/bin/nvidia-smi",
+                "/dev/nvidia0",
+                "/dev/nvidiactl",
+                "/proc/driver/nvidia/version",
+                "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                "/usr/lib64/libcuda.so.1",
+                "/usr/lib/libcuda.so.1",
+                "/usr/local/cuda/lib64/libcuda.so.1"
+            )
         }
-        return standardCandidates.any { File(it).exists() }
+        if (standardCandidates.any { resolvePath(it).exists() }) {
+            return true
+        }
+
+        if (!isWin) {
+            // Flatpak mounts NVIDIA GL/CUDA driver extensions under /usr/lib/x86_64-linux-gnu/GL/nvidia-*
+            val flatpakGlDir = resolvePath("/usr/lib/x86_64-linux-gnu/GL")
+            val hasFlatpakNvidiaLib = flatpakGlDir.listFiles()?.any { dir ->
+                dir.isDirectory && dir.name.startsWith("nvidia") &&
+                    (File(dir, "extra/libcuda.so.1").exists() || File(dir, "lib/libcuda.so.1").exists())
+            } == true
+            if (hasFlatpakNvidiaLib) {
+                return true
+            }
+        }
+
+        return false
     }
 
     fun isRuntimeInstalled(useCuda: Boolean): Boolean {

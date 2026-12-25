@@ -100,7 +100,8 @@ class SwordManager(
         if (!exists()) {
             mkdirs()
         }
-    }
+    },
+    deferInitialLoad: Boolean = false
 ) {
     companion object {
         private const val MAX_CHAPTER_CACHE_ENTRIES = 32
@@ -120,10 +121,13 @@ class SwordManager(
         private val WHITESPACE_SPLIT_REGEX = Regex("""\s+""")
     }
 
-    private val installManager = InstallManager()
+    private val installManager by lazy { InstallManager() }
+    var isImportServiceInitialized by mutableStateOf(false)
+        private set
     @Volatile private var importServiceInitialized = false
     val importService by lazy {
         importServiceInitialized = true
+        isImportServiceInitialized = true
         BookImportService(this)
     }
     private val moduleBooksCache = mutableMapOf<String, List<ModuleBook>>()
@@ -182,9 +186,11 @@ class SwordManager(
     var isOperationSuccess by mutableStateOf(true)
 
     init {
-        configureBookPath()
-        refreshInstalledBooks()
-        refreshInstallers()
+        if (!deferInitialLoad) {
+            configureBookPath()
+            refreshInstalledBooks()
+            refreshInstallers()
+        }
     }
 
     fun configureBookPath() {
@@ -326,6 +332,19 @@ class SwordManager(
         availableInstallers.addAll(installers.keys)
         if (!availableInstallers.contains(selectedInstallerName) && availableInstallers.isNotEmpty()) {
             selectedInstallerName = availableInstallers.first()
+        }
+    }
+
+    suspend fun refreshInstallersAsync() {
+        val keys = withContext(Dispatchers.IO) {
+            installManager.installers.keys.toList()
+        }
+        withContext(Dispatchers.Main) {
+            availableInstallers.clear()
+            availableInstallers.addAll(keys)
+            if (!availableInstallers.contains(selectedInstallerName) && availableInstallers.isNotEmpty()) {
+                selectedInstallerName = availableInstallers.first()
+            }
         }
     }
 

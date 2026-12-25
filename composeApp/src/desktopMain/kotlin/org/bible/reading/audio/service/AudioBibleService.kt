@@ -33,7 +33,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class AudioBibleService(
     val appDir: File,
-    scope: CoroutineScope? = null
+    scope: CoroutineScope? = null,
+    deferInitialScan: Boolean = false
 ) {
     private val ownsScope: Boolean = scope == null
     private val scope: CoroutineScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -84,10 +85,10 @@ class AudioBibleService(
                 preferencesManager.savePreferences(updated)
             }
         }
-        applyPreferences(preferences, persist = false)
+        applyPreferences(preferences, persist = false, triggerScan = !deferInitialScan)
     }
 
-    fun applyPreferences(newPrefs: AudioPreferences, persist: Boolean = true) {
+    fun applyPreferences(newPrefs: AudioPreferences, persist: Boolean = true, triggerScan: Boolean = true) {
         preferences = newPrefs
         if (persist) {
             preferencesManager.savePreferences(newPrefs)
@@ -105,7 +106,9 @@ class AudioBibleService(
         }
         currentStrategy = strategy
 
-        rescanAsync()
+        if (triggerScan) {
+            rescanAsync()
+        }
     }
 
     fun setAudioDirectory(path: String) {

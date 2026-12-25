@@ -27,14 +27,19 @@ import java.time.LocalDateTime
  *   ---BODY---
  *   <rest of file is the body>
  */
-class NotesRepository(private val appDir: File) {
+class NotesRepository(
+    private val appDir: File,
+    deferInitialLoad: Boolean = false
+) {
 
     companion object {
         private val SAFE_EXPORT_NAME_REGEX = Regex("[^A-Za-z0-9_\\- ]")
         private val SANITIZE_MODULE_KEY_REGEX = Regex("[^A-Za-z0-9_\\-]")
     }
 
-    private val notesDir = File(appDir, "notes").apply { mkdirs() }
+    private val notesDir = File(appDir, "notes")
+    private val loadLock = Any()
+    @Volatile private var loaded = false
     private val persistLock = Any()
     @OptIn(ExperimentalCoroutinesApi::class)
     private val writeDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -44,7 +49,34 @@ class NotesRepository(private val appDir: File) {
     val notes = mutableStateListOf<StudyNote>()
 
     init {
-        loadAll()
+        if (!deferInitialLoad) {
+            loadAll()
+        }
+    }
+
+    /**
+     * Loads notes from disk on [Dispatchers.IO] if not yet loaded, then populates [notes] on [Dispatchers.Main].
+     */
+    suspend fun ensureLoadedAsync() {
+        if (loaded) return
+        val loadedNotes = withContext(Dispatchers.IO) {
+            synchronized(loadLock) {
+                if (loaded) return@withContext null
+                readAllNotesFromDisk()
+            }
+        } ?: return
+        withContext(Dispatchers.Main) {
+            synchronized(loadLock) {
+                if (loaded) return@withContext
+                // Preserve any notes created in-memory before the initial disk load finished
+                val existingIds = notes.mapTo(HashSet()) { it.id }
+                val merged = (loadedNotes.filter { it.id !in existingIds } + notes)
+                    .sortedBy { it.createdAt }
+                notes.clear()
+                notes.addAll(merged)
+                loaded = true
+            }
+        }
     }
 
     // ── Public API ────────────────────────────────────────────────────────────
@@ -404,20 +436,25 @@ class NotesRepository(private val appDir: File) {
         }
     }
 
-    private fun loadAll() {
-        notes.clear()
-        if (!notesDir.exists()) return
+    private fun readAllNotesFromDisk(): List<StudyNote> {
+        if (!notesDir.exists()) return emptyList()
+        val parsed = mutableListOf<StudyNote>()
         notesDir.listFiles()?.forEach { moduleFolder ->
             if (moduleFolder.isDirectory) {
                 moduleFolder.listFiles { f -> f.extension == "note" }?.forEach { noteFile ->
-                    parseNote(noteFile)?.let { notes.add(it) }
+                    parseNote(noteFile)?.let { parsed.add(it) }
                 }
             }
         }
-        // Sort by createdAt for stable ordering
-        val sorted = notes.sortedBy { it.createdAt }
-        notes.clear()
-        notes.addAll(sorted)
+        return parsed.sortedBy { it.createdAt }
+    }
+
+    private fun loadAll() {
+        synchronized(loadLock) {
+            notes.clear()
+            notes.addAll(readAllNotesFromDisk())
+            loaded = true
+        }
     }
 
     private fun parseNote(file: File): StudyNote? {

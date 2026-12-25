@@ -475,7 +475,9 @@ fun FurtherStudyView(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             // Import queue status notification placed to the left of Module Info
-                            ImportQueueStatusChip(manager.importService)
+                            if (manager.isImportServiceInitialized) {
+                                ImportQueueStatusChip(manager.importService)
+                            }
 
                             // Module Info button
                             if (selectedModule != null) {

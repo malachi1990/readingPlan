@@ -57,6 +57,11 @@ private val PLAN_DATE_FORMATTER = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy"
 
 @Composable
 fun App(state: PlanState = remember { PlanState() }) {
+    LaunchedEffect(state.currentTab) {
+        if (state.currentTab == MainAppTab.FURTHER_STUDY || state.currentTab == MainAppTab.MANAGE_NOTES) {
+            state.ensureNotesLoadedAsync()
+        }
+    }
     BibleReadingPlanTheme(
         themeMode = state.appearancePreferences.themeMode,
         fontSelection = state.appearancePreferences.fontSelection,
@@ -137,7 +142,7 @@ fun App(state: PlanState = remember { PlanState() }) {
                                 Text("Settings", fontWeight = FontWeight.SemiBold)
                             }
 
-                            if (state.currentTab != MainAppTab.FURTHER_STUDY) {
+                            if (state.currentTab != MainAppTab.FURTHER_STUDY && state.swordManager.isImportServiceInitialized) {
                                 ImportQueueStatusChip(state.swordManager.importService)
                             }
 
@@ -223,14 +228,17 @@ fun App(state: PlanState = remember { PlanState() }) {
             }
 
             // Unified Add Books dialog (Install from Remote / Installed Books / Import from Local)
-            val isLocalQueueRequested = state.swordManager.importService.isQueueDialogOpen
+            val isLocalQueueRequested = state.swordManager.isImportServiceInitialized &&
+                state.swordManager.importService.isQueueDialogOpen
             if (state.showDownloadDialog || isLocalQueueRequested) {
                 DownloadBibleDialog(
                     manager = state.swordManager,
                     initialTab = if (isLocalQueueRequested) 2 else state.addBooksInitialTab,
                     onDismissRequest = {
                         state.showDownloadDialog = false
-                        state.swordManager.importService.isQueueDialogOpen = false
+                        if (state.swordManager.isImportServiceInitialized) {
+                            state.swordManager.importService.isQueueDialogOpen = false
+                        }
                     },
                     onOpenStudy = { book ->
                         state.swordManager.pendingStudyModule = book

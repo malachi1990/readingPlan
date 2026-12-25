@@ -4,6 +4,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.bible.reading.dto.Bible
 import org.bible.reading.dto.BookCollection
 import org.bible.reading.dto.DailyReading
@@ -41,15 +43,19 @@ enum class PlanStrategyChoice(val displayName: String, val description: String) 
     WEEKDAY_ONLY("Weekday Only", "Read on weekdays (Monday-Friday) and rest on weekends")
 }
 
-class PlanState(planStorageDir: File? = null, ttsStorageDir: File? = null) {
+class PlanState(
+    planStorageDir: File? = null,
+    ttsStorageDir: File? = null,
+    private val deferInitialLoad: Boolean = false
+) {
     // JSword Manager instance
-    val swordManager = SwordManager()
+    val swordManager = SwordManager(deferInitialLoad = deferInitialLoad)
 
     // Repository for persisting/loading the active reading plan in the app directory
     val planRepository = ReadingPlanRepository(planStorageDir ?: swordManager.appDir)
 
     // Shared repository for study notes across Further Study and Manage Notes
-    val notesRepository = NotesRepository(planStorageDir ?: swordManager.appDir)
+    val notesRepository = NotesRepository(planStorageDir ?: swordManager.appDir, deferInitialLoad = deferInitialLoad)
 
     // Navigation Tab
     var currentTab by mutableStateOf(MainAppTab.READING_PLAN)
@@ -68,7 +74,7 @@ class PlanState(planStorageDir: File? = null, ttsStorageDir: File? = null) {
     }
 
     // Audio Bible Service & settings dialog
-    val audioService: AudioBibleService = AudioBibleService(swordManager.appDir)
+    val audioService: AudioBibleService = AudioBibleService(swordManager.appDir, deferInitialScan = deferInitialLoad)
     var showAudioSettingsDialog by mutableStateOf(false)
 
     // Text-to-Speech Service & settings dialog
@@ -195,15 +201,33 @@ class PlanState(planStorageDir: File? = null, ttsStorageDir: File? = null) {
     var lastSavedFile by mutableStateOf<File?>(null)
 
     init {
-        loadSavedPlanIfPresent()
+        if (!deferInitialLoad) {
+            loadSavedPlanIfPresent()
+        }
     }
 
     /**
-     * Checks the app directory for a previously saved reading plan and loads it (along with its configuration).
-     * Returns true if a saved plan was found and loaded.
+     * Performs deferred startup I/O on [Dispatchers.IO] after the main window is shown,
+     * applying observable Compose state updates on [Dispatchers.Main].
      */
-    fun loadSavedPlanIfPresent(): Boolean {
-        val snapshot = planRepository.loadPlan() ?: return false
+    suspend fun initializeDeferredState() {
+        val snapshot = withContext(Dispatchers.IO) {
+            planRepository.loadPlan()
+        }
+        withContext(Dispatchers.Main) {
+            if (snapshot != null && readingPlan == null) {
+                applySavedPlanSnapshot(snapshot)
+            }
+        }
+        swordManager.refreshInstalledBooksAsync()
+        audioService.rescanAsync()
+    }
+
+    suspend fun ensureNotesLoadedAsync() {
+        notesRepository.ensureLoadedAsync()
+    }
+
+    private fun applySavedPlanSnapshot(snapshot: SavedPlanSnapshot) {
         snapshot.selectedStrategyChoice?.let { selectedStrategyChoice = it }
         snapshot.chaptersPerDay?.let { chaptersPerDay = it }
         snapshot.chaptersOnSunday?.let { chaptersOnSunday = it }
@@ -216,6 +240,15 @@ class PlanState(planStorageDir: File? = null, ttsStorageDir: File? = null) {
         snapshot.startDate?.let { startDate = it }
         selectedCustomStrategyName = snapshot.selectedCustomStrategyName
         readingPlan = snapshot.plan
+    }
+
+    /**
+     * Checks the app directory for a previously saved reading plan and loads it (along with its configuration).
+     * Returns true if a saved plan was found and loaded.
+     */
+    fun loadSavedPlanIfPresent(): Boolean {
+        val snapshot = planRepository.loadPlan() ?: return false
+        applySavedPlanSnapshot(snapshot)
         return true
     }
 

@@ -1,4 +1,5 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJLinkTask
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.File
@@ -76,11 +77,8 @@ compose.desktop {
             vendor = "Bible Reading Plan"
 
             modules(
-                "java.instrument",
+                "java.logging",
                 "java.management",
-                "java.naming",
-                "java.prefs",
-                "java.sql",
                 "java.xml",
                 "jdk.crypto.ec",
                 "jdk.unsupported"
@@ -313,6 +311,17 @@ tasks.register("buildFlatpak") {
     dependsOn(packageFlatpak)
 }
 
+
+tasks.withType<AbstractJLinkTask>().configureEach {
+    // Keep bin/java in the bundled JRE so KokoroManager can spawn KokoroOrtWorker
+    // as an isolated child JVM without requiring a system-installed Java runtime.
+    val getter = AbstractJLinkTask::class.java.methods
+        .firstOrNull { it.name.startsWith("getStripNativeCommands") && it.parameterCount == 0 }
+        ?: error("Could not find stripNativeCommands property on AbstractJLinkTask")
+    @Suppress("UNCHECKED_CAST")
+    val stripNativeCommandsProp = getter.invoke(this) as org.gradle.api.provider.Property<Boolean>
+    stripNativeCommandsProp.set(false)
+}
 
 tasks.withType<Test>().configureEach {
     if (System.getProperty("os.name").lowercase().contains("linux")) {

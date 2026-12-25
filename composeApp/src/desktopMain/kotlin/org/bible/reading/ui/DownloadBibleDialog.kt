@@ -59,6 +59,11 @@ fun DownloadBibleDialog(
     LaunchedEffect(initialTab) {
         selectedTab = initialTab.coerceIn(0, 2)
     }
+    LaunchedEffect(manager) {
+        if (manager.availableInstallers.isEmpty()) {
+            manager.refreshInstallersAsync()
+        }
+    }
     var searchQuery by remember { mutableStateOf("") }
     var installedSearchQuery by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf(DownloadCategoryFilter.BIBLES) }
@@ -134,7 +139,7 @@ fun DownloadBibleDialog(
                         onClick = { selectedTab = 1 },
                         text = { Text("Installed Books (${manager.installedBooks.size})", fontWeight = FontWeight.SemiBold) }
                     )
-                    val queueCount = manager.importService.queueItems.size
+                    val queueCount = if (manager.isImportServiceInitialized) manager.importService.queueItems.size else 0
                     Tab(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },

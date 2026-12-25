@@ -56,15 +56,27 @@ class TtsService(
         return if (trimmed.isNotBlank()) File(trimmed) else File(appDir, "tts")
     }
 
-    val piperManager = PiperManager(appDir) { resolveTtsDownloadDir() }
-    val kokoroManager = KokoroManager(appDir, ttsDirProvider = { resolveTtsDownloadDir() })
-    val systemTtsEngine = SystemTtsEngine()
+    @Volatile private var piperManagerInitialized = false
+    val piperManager: PiperManager by lazy {
+        piperManagerInitialized = true
+        PiperManager(appDir) { resolveTtsDownloadDir() }
+    }
+    @Volatile private var kokoroManagerInitialized = false
+    val kokoroManager: KokoroManager by lazy {
+        kokoroManagerInitialized = true
+        KokoroManager(appDir, ttsDirProvider = { resolveTtsDownloadDir() })
+    }
+    val systemTtsEngine: SystemTtsEngine by lazy { SystemTtsEngine() }
 
-    val cacheDir = File(File(appDir, "tts"), "cache").apply { mkdirs() }
+    val cacheDir: File by lazy { File(File(appDir, "tts"), "cache").apply { mkdirs() } }
     private val cacheLock = Any()
 
     internal var directSynthesizerOverride: (suspend (text: String, targetMp3File: File, voice: TtsVoice) -> Result<File>)? = null
-    val audioLibrary: TtsAudioLibrary by lazy { TtsAudioLibrary(this) }
+    @Volatile private var audioLibraryInitialized = false
+    val audioLibrary: TtsAudioLibrary by lazy {
+        audioLibraryInitialized = true
+        TtsAudioLibrary(this)
+    }
 
     // Observable states for UI feedback
     var isSynthesizing by mutableStateOf(false)
@@ -1143,9 +1155,13 @@ class TtsService(
     fun release() {
         activeJob?.cancel()
         activeJob = null
-        audioLibrary.release()
+        if (audioLibraryInitialized) {
+            audioLibrary.release()
+        }
         cancelAllQueueJobs()
-        kokoroManager.release()
+        if (kokoroManagerInitialized) {
+            kokoroManager.release()
+        }
         if (ownsScope) {
             scope.cancel()
         }

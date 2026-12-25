@@ -887,7 +887,7 @@ private fun KokoroConfigurationCard(ttsService: TtsService) {
                         )
                     } else if (prefs.kokoroUseCuda && resolvedPaths?.nvidiaGpuPresent == false) {
                         Text(
-                            text = "No NVIDIA GPU tool (nvidia-smi) detected; CUDA may fail or fall back to CPU.",
+                            text = "No NVIDIA GPU or CUDA driver detected; CUDA may fail or fall back to CPU.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.error
                         )

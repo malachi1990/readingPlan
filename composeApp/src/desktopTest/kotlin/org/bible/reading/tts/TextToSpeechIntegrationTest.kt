@@ -304,6 +304,48 @@ class TextToSpeechIntegrationTest {
     }
 
     @Test
+    fun testNvidiaGpuDetectionFallbacks() {
+        val tempDir = Files.createTempDirectory("nvidia_detect_test").toFile()
+        try {
+            val mgr = KokoroManager(tempDir, phonemizerOverride = { _, _ -> "həloʊ" })
+
+            fun newRoot(): File = Files.createTempDirectory(tempDir.toPath(), "root").toFile()
+
+            // Nothing present
+            val emptyRoot = newRoot()
+            assertFalse(mgr.isNvidiaGpuPresent(osName = "Linux", pathEnv = "", rootPrefix = emptyRoot))
+
+            // Device node fallback (/dev/nvidia0)
+            val devRoot = newRoot()
+            File(devRoot, "dev/nvidia0").apply { parentFile.mkdirs(); createNewFile() }
+            assertTrue(mgr.isNvidiaGpuPresent(osName = "Linux", pathEnv = "", rootPrefix = devRoot))
+
+            // libcuda.so.1 fallback
+            val libRoot = newRoot()
+            File(libRoot, "usr/lib/x86_64-linux-gnu/libcuda.so.1").apply { parentFile.mkdirs(); createNewFile() }
+            assertTrue(mgr.isNvidiaGpuPresent(osName = "Linux", pathEnv = "", rootPrefix = libRoot))
+
+            // /proc/driver/nvidia/version fallback
+            val procRoot = newRoot()
+            File(procRoot, "proc/driver/nvidia/version").apply { parentFile.mkdirs(); createNewFile() }
+            assertTrue(mgr.isNvidiaGpuPresent(osName = "Linux", pathEnv = "", rootPrefix = procRoot))
+
+            // Flatpak NVIDIA GL extension fallback
+            val flatpakRoot = newRoot()
+            File(flatpakRoot, "usr/lib/x86_64-linux-gnu/GL/nvidia-560-35-03/extra/libcuda.so.1")
+                .apply { parentFile.mkdirs(); createNewFile() }
+            assertTrue(mgr.isNvidiaGpuPresent(osName = "Linux", pathEnv = "", rootPrefix = flatpakRoot))
+
+            // PATH lookup fallback
+            val binDir = File(newRoot(), "custom/bin").apply { mkdirs() }
+            File(binDir, "nvidia-smi").createNewFile()
+            assertTrue(mgr.isNvidiaGpuPresent(osName = "Linux", pathEnv = binDir.absolutePath, rootPrefix = emptyRoot))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun testAudioTrackGeneralSupport() {
         val tempFile = File.createTempFile("tts_track_test", ".mp3").apply { deleteOnExit() }
         tempFile.writeBytes(ByteArray(100))
